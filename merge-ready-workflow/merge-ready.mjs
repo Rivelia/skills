@@ -1,18 +1,20 @@
 export const meta = {
   name: 'merge-ready',
-  description: 'Repeat the adversarial code review over a scope, each round opened by a comment pass and its finders re-scouted over the files not yet clean for two rounds, until a round fixes nothing medium or higher that changes production behaviour and fewer than half its finders reported a medium-or-higher fix, confirmed by a round over the full scope; then simplify the same scope with the comment flags as seeds, strip what simplify wrote, and review the reshapes once',
+  description: 'Open with a comment pass over the scope, then repeat the adversarial code review over it, each round\'s finders re-scouted over the files not yet clean for two rounds, until a round fixes nothing medium or higher that changes production behaviour and fewer than half its finders reported a medium-or-higher fix, confirmed by a round over the full scope that only a high-or-higher fix or failure reopens; then simplify the same scope with the comment flags on every round\'s fixes as seeds, strip what simplify wrote, and review the reshapes once',
   phases: [
     { title: 'Prepare', detail: 'Sonnet runs the command listing the files in scope', model: 'sonnet' },
-    { title: 'Comments', detail: 'the no-comments workflow (no-comments.mjs): full before every round and after simplify, flags before simplify, delete-only after the closing review' },
+    { title: 'Comments', detail: 'the no-comments workflow (no-comments.mjs): full before round 1 and after simplify, flags over every round\'s fixes before simplify, delete-only after the closing review' },
     { title: 'Scout', detail: 'the session model (or args.model) at medium effort designs the finder dimensions afresh for the round' },
     { title: 'Review', detail: 'the adversarial-review workflow (review.mjs) over the round\'s dimensions' },
-    { title: 'Triage', detail: 'Opus classifies each fixed medium-or-higher finding by the kinds of change in its hunks; a production kind means another round; runs beside the next round when the finders already justify one; otherwise the loop waits for it before deciding whether to stop', model: 'opus' },
+    { title: 'Triage', detail: 'Opus classifies each fixed medium-or-higher finding (high-or-higher in a confirmation round) by the kinds of change in its hunks; a production kind means another round; runs beside the next round when the finders already justify one; otherwise the loop waits for it before deciding whether to stop', model: 'opus' },
     { title: 'Simplify', detail: 'the simplify-converge workflow (simplify.mjs) over the same scope, which computes its own file lists and commits its changes' },
   ],
 }
 
 const SCOPES = ['uncommitted', 'branch', 'unpushed', 'since', 'codebase']
-const canJustifyAnotherRound = (f) => ['medium', 'high', 'critical'].includes(f.severity)
+const SEVERITIES = ['nit', 'low', 'medium', 'high', 'critical']
+const atOrAbove = (threshold) => (f) => SEVERITIES.indexOf(f.severity) >= SEVERITIES.indexOf(threshold)
+const canJustifyAnotherRound = atOrAbove('medium')
 const MAX_ROUNDS = 25
 const QUIET_ROUNDS = 2
 
@@ -518,7 +520,7 @@ let stopReason = null
 let stopDetail = null
 const excludedKindsTable = {}
 
-log(`scope ${SCOPE}${BASE ? ` against ${BASE.slice(0, 8)}` : ''}, up to ${MAX_ROUNDS} review round(s), each opened by a comment pass, scout and implementers on ${MODEL || 'the session model'}, simplify afterwards`)
+log(`scope ${SCOPE}${BASE ? ` against ${BASE.slice(0, 8)}` : ''}, a comment pass, then up to ${MAX_ROUNDS} review round(s), scout and implementers on ${MODEL || 'the session model'}, simplify afterwards`)
 
 phase('Prepare')
 const { value: launch, error: prepareError } = await runCopy(PREPARE_SECTIONS, 'the files in scope the review loop starts from', 'prepare', 'Prepare', PREPARE_OPTS)
@@ -594,14 +596,14 @@ function updateStreaks(inScope, dimensions, review, fixed) {
   for (const f of fixed.flatMap((x) => x.files || [])) cleanStreak.delete(f)
 }
 
-async function runTriage(round, candidates, findings) {
+async function runTriage(round, candidates, findings, threshold) {
   const triage = { failed: false, productionIds: [] }
   if (!candidates.length) return triage
   const t = await run(triagePrompt(round, candidates, findings), { label: `triage @${round}`, phase: 'Triage', schema: TRIAGE_SCHEMA, ...TRIAGE_OPTS })
   if (!t) {
     triage.failed = true
     triage.productionIds = candidates.map((f) => f.id)
-    log(`round ${round}: the triage agent died; every medium-or-higher fix is assumed to have changed production behaviour`)
+    log(`round ${round}: the triage agent died; every ${threshold}-or-higher fix is assumed to have changed production behaviour`)
   } else {
     const isProduction = (v) => v.kinds.some((k) => CHANGE_KINDS[k] && CHANGE_KINDS[k].production)
     triage.productionIds = candidates
@@ -627,20 +629,24 @@ function trimmedReview(review) {
 const backgroundTriages = []
 let confirmNext = false
 
-for (let round = 1; launch && round <= MAX_ROUNDS; round++) {
+let openingComments = null
+let openingCommentsSkipped = null
+if (launch) {
   phase('Comments')
-  const passFiles = round === 1 ? launch.files : allFixes.filter((f) => f.round === round - 1).flatMap((f) => f.files || [])
-  const pass = await commentPass('full', passFiles, passBase, `r${round}`)
+  const pass = await commentPass('full', launch.files, BASE, 'opening')
+  openingComments = pass.result
+  openingCommentsSkipped = pass.skipped
   const passFailure = commentFailure(pass)
   if (passFailure) {
-    rounds.push({ round, comments: pass.result, review: null, triage: null, decision: null, error: `the comment pass: ${passFailure}` })
     stopReason = 'comments-failed'
-    stopDetail = `round ${round}: the comment pass failed: ${passFailure}`
-    log(`round ${round}: stopping, the comment pass failed: ${passFailure}`)
-    break
+    stopDetail = `the opening comment pass failed: ${passFailure}`
+    log(`stopping before round 1, the opening comment pass failed: ${passFailure}`)
+  } else if (pass.result?.head) {
+    passBase = pass.result.head
   }
-  if (pass.result?.head) passBase = pass.result.head
+}
 
+for (let round = 1; launch && !stopReason && round <= MAX_ROUNDS; round++) {
   phase('Scout')
   const fullScope = [...new Set([...launch.files, ...allFixes.flatMap((f) => f.files || []), ...commentTouched])].sort()
   const active = fullScope.filter((f) => (cleanStreak.get(f) || 0) < QUIET_ROUNDS)
@@ -654,9 +660,7 @@ for (let round = 1; launch && round <= MAX_ROUNDS; round++) {
     ? await scoutRound(round, inScope)
     : { stop: 'scope-empty', detail: `round ${round} found nothing in scope` }
   if (scouted.stop) {
-    const entry = { round, comments: pass.result, review: null, triage: null, decision: null, error: scouted.detail }
-    if (pass.skipped) entry.commentsSkipped = pass.skipped
-    rounds.push(entry)
+    rounds.push({ round, review: null, triage: null, decision: null, error: scouted.detail })
     stopReason = scouted.stop
     stopDetail = scouted.detail
     break
@@ -674,10 +678,9 @@ for (let round = 1; launch && round <= MAX_ROUNDS; round++) {
   if (INTENT_NOTE) reviewArgs.intent = INTENT_NOTE
   const { result: review, error } = await runChild(input.reviewScript, reviewArgs, 'review workflow')
 
-  const entry = { round, comments: pass.result, review, triage: null, decision: null }
+  const entry = { round, review, triage: null, decision: null }
   if (confirmation) entry.confirmation = true
   if (setAside) entry.setAside = setAside
-  if (pass.skipped) entry.commentsSkipped = pass.skipped
   if (missing.length) entry.unassignedFiles = missing
   if (error) entry.error = error
   rounds.push(entry)
@@ -695,8 +698,10 @@ for (let round = 1; launch && round <= MAX_ROUNDS; round++) {
   updateStreaks(inScope, dimensions, review, fixed)
   const covered = findings.filter((f) => f.outcome === 'covered')
   const resolved = fixed.length + covered.length
-  const candidates = [...fixed, ...covered].filter(canJustifyAnotherRound)
-  const unhandled = findings.filter((f) => canJustifyAnotherRound(f) && (f.status === 'agent_failed' || f.outcome === 'agent_failed') && f.failedAt !== 'cleanup')
+  const threshold = confirmation ? 'high' : 'medium'
+  const justifies = atOrAbove(threshold)
+  const candidates = [...fixed, ...covered].filter(justifies)
+  const unhandled = findings.filter((f) => justifies(f) && (f.status === 'agent_failed' || f.outcome === 'agent_failed') && f.failedAt !== 'cleanup')
   const finderKeys = new Set(dimensions.map((d) => d.key))
   const productiveFinders = new Set(
     candidates
@@ -710,26 +715,26 @@ for (let round = 1; launch && round <= MAX_ROUNDS; round++) {
     confirmed: findings.filter((f) => f.status === 'confirmed').length,
     fixed: fixed.length,
     covered: covered.length,
-    resolvedMediumOrHigher: candidates.length,
+    resolvedAtThreshold: candidates.length,
     productiveFinders: productiveFinders.size,
-    agentFailedMediumOrHigher: unhandled.length,
+    agentFailedAtThreshold: unhandled.length,
   }
 
   const reasons = []
   if (productiveFinders.size * 2 >= dimensions.length) {
-    reasons.push(`${productiveFinders.size} of ${dimensions.length} finder(s) reported a medium-or-higher issue that was fixed or covered (${[...productiveFinders].join(', ')})`)
+    reasons.push(`${productiveFinders.size} of ${dimensions.length} finder(s) reported a ${threshold}-or-higher issue that was fixed or covered (${[...productiveFinders].join(', ')})`)
   }
   if (counts.finderFailures) {
     reasons.push(`finder(s) ${review.finderFailures.join(', ')} failed, so their dimension was never reviewed`)
   }
   if (unhandled.length) {
-    reasons.push(`medium-or-higher finding(s) #${unhandled.map((f) => f.id).join(', #')} lost their skeptic or implementer, so they were never verified or fixed`)
+    reasons.push(`${threshold}-or-higher finding(s) #${unhandled.map((f) => f.id).join(', #')} lost their skeptic or implementer, so they were never verified or fixed`)
   }
-  entry.decision = { counts, reasons }
-  const triaged = runTriage(round, candidates, findings).then((triage) => {
+  entry.decision = { threshold, counts, reasons }
+  const triaged = runTriage(round, candidates, findings, threshold).then((triage) => {
     entry.triage = triage
     if (triage.productionIds.length) {
-      reasons.unshift(`${triage.productionIds.length} medium-or-higher fix(es) changed production behaviour (#${triage.productionIds.join(', #')})`)
+      reasons.unshift(`${triage.productionIds.length} ${threshold}-or-higher fix(es) changed production behaviour (#${triage.productionIds.join(', #')})`)
     }
   })
   Object.assign(excludedKindsTable, review.excludedKinds)
@@ -755,7 +760,7 @@ for (let round = 1; launch && round <= MAX_ROUNDS; round++) {
   }
   if (reasons.length === 0) {
     stopReason = 'converged'
-    log(`round ${round}: ${resolved} issue(s) resolved, ${counts.resolvedMediumOrHigher} of them medium or higher from ${counts.productiveFinders} of ${counts.finders} finder(s), none of those in production code; the review loop is done`)
+    log(`round ${round}: ${resolved} issue(s) resolved, ${counts.resolvedAtThreshold} of them ${threshold} or higher from ${counts.productiveFinders} of ${counts.finders} finder(s), none of those in production code; the review loop is done`)
     break
   }
   log(`round ${round}: ${resolved} issue(s) resolved by ${counts.finders} finder(s); another round because ${reasons.join('; ')}`)
@@ -783,9 +788,7 @@ if (stopReason !== 'converged') {
   log(`simplify skipped: the review loop ended on ${stopReason}`)
 } else {
   phase('Comments')
-  const lastRound = rounds[rounds.length - 1].round
-  const lastFixFiles = allFixes.filter((f) => f.round === lastRound).flatMap((f) => f.files || [])
-  const sp = await commentPass('flags', lastFixFiles, passBase, 'seeds')
+  const sp = await commentPass('flags', allFixes.flatMap((f) => f.files || []), passBase, 'seeds')
   seedsComments = sp.result
   const spFailure = commentFailure(sp)
   if (spFailure) {
@@ -887,6 +890,8 @@ return {
   stopReason,
   stopDetail,
   agentLimit,
+  openingComments,
+  openingCommentsSkipped,
   rounds,
   possiblyDirty: [...allPossiblyDirty],
   seedsComments,

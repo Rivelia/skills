@@ -29,8 +29,8 @@ Every workflow commits a dirty tree as `W` (`wip: …`) before launch, after ask
 
 ## Merge-ready
 
-1. Every review round opens with a `full` pass: round 1 over the scope, round N+1 over the files round N's fixes touched, bounded by the diff since the previous pass. Its reshapes are reviewed by the round that follows and never count toward another round.
-2. Once the loop converges: a `flags` pass over the last round's fix files, simplify with those seeds (it commits itself), a `full` pass over the files simplify touched.
+1. A `full` pass over the scope opens the run, before round 1; no pass runs between rounds. Its reshapes are reviewed by round 1 and never count toward another round.
+2. Once the loop converges: a `flags` pass over every round's fix files, bounded by the diff since the opening pass, so it strips what every round's fixes wrote; simplify with those seeds (it commits itself), a `full` pass over the files simplify touched.
 3. When a `MUST KILL` reshape or an encoding landed since the last review round: one review round scoped to those files, which never extends the loop.
 4. A `delete-only` pass over that round's fixes ends the run.
 
