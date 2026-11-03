@@ -35,6 +35,8 @@ Apply a confirmed `not_fixed` finding yourself when it comes with a concrete pla
 
 ## 4. Push
 
+Push only a HEAD that a merge-ready run ended on, or that HEAD plus changes that need no review: a rebase with no conflicts to resolve, or a fix for a lint, formatting or syntax error that leaves behaviour unchanged. Merge-ready must review every other commit made after its run ended, so each one goes through a new merge-ready run before the push. That includes a `not_fixed` plan, a change from the user's answer to a hold, your own fix to the run's output, a pipeline fix and a conflict resolution. Launch the run with the last run's final HEAD as its scope, so it covers only the unseen commits. Read its result as in step 3, including the hold conditions. Checks and browser verification don't replace this run.
+
 Push with the hooks running; `--no-verify` is off-limits. A pre-push hook that runs the whole suite can time out while the other workflows load the machine. Rerun each failing file on its own. If it passes alone and the diff doesn't touch it, push again, and wait for the load to drop if it fails again. A test that also fails alone is a real failure: fix it in the MR's worktree.
 
 ## 5. Ready, approve, merge
