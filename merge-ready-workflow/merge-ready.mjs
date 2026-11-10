@@ -1,13 +1,13 @@
 export const meta = {
   name: 'merge-ready',
-  description: 'Open with a comment pass over the scope, then repeat the adversarial code review over it, each round\'s finders re-scouted over the files not yet clean for two rounds, until a round fixes nothing medium or higher that changes production behaviour and fewer than half its finders reported a medium-or-higher fix, confirmed by a round over the full scope that only a high-or-higher fix or failure reopens, or until a design review of a file fixed in three rounds in a row proposes a redesign; then simplify the same scope with the comment flags on every round\'s fixes as seeds, strip what simplify wrote, and review the reshapes once',
+  description: 'Open with a comment pass over the scope, then repeat the adversarial code review over it, each round\'s finders re-scouted over the files not yet clean for two rounds, until a round fixes nothing medium or higher that changes production behaviour and fewer than half its finders reported a medium-or-higher fix, confirmed by a round over the full scope that only a high-or-higher fix or failure reopens, or until a design review of a file fixed in three rounds in a row proposes a redesign that cannot land on its own; then simplify the same scope with the comment flags on every round\'s fixes as seeds, strip what simplify wrote, and review the reshapes once',
   phases: [
     { title: 'Prepare', detail: 'Sonnet runs the command listing the files in scope', model: 'sonnet' },
     { title: 'Comments', detail: 'the no-comments workflow (no-comments.mjs): full before round 1 and after simplify, flags over every round\'s fixes before simplify, delete-only after the closing review' },
     { title: 'Scout', detail: 'the session model (or args.model) at medium effort designs the finder dimensions afresh for the round' },
     { title: 'Review', detail: 'the adversarial-review workflow (review.mjs) over the round\'s dimensions' },
     { title: 'Triage', detail: 'Opus classifies each fixed medium-or-higher finding (high-or-higher in a confirmation round) by the kinds of change in its hunks; a production kind means another round; runs beside the next round when the finders already justify one; otherwise the loop waits for it before deciding whether to stop', model: 'opus' },
-    { title: 'Design', detail: 'Opus at high effort asks, of a file that took a production fix in each of three rounds in a row, whether one redesign removes the whole family of defects; a redesign stops the loop', model: 'opus' },
+    { title: 'Design', detail: 'Opus at high effort asks, of a file that took a production fix in each of three rounds in a row, whether one redesign removes the whole family of defects; a redesign that claims no cost, survives a skeptic, adds lines only to tests and named files, shrinks them and keeps the check passing lands and the loop goes on; any other stops it', model: 'opus' },
     { title: 'Simplify', detail: 'the simplify-converge workflow (simplify.mjs) over the same scope, which computes its own file lists and commits its changes' },
   ],
 }
@@ -83,6 +83,13 @@ const commentCandidates = (files) => [...new Set(files)].filter((f) => COMMENT_E
 const SCOUT_OPTS = { ...(MODEL ? { model: MODEL } : {}), effort: 'medium' }
 const TRIAGE_OPTS = { model: 'opus', effort: 'medium' }
 const DESIGN_OPTS = { model: 'opus', effort: 'high' }
+const REDESIGN_OPTS = { ...(MODEL ? { model: MODEL } : {}), effort: 'high' }
+const CHECK_OPTS = { model: 'haiku', effort: 'low' }
+const COMMIT_OPTS = { model: 'sonnet', effort: 'low' }
+
+const COSTS = 'every cost of the redesign against the current code: behaviour it changes beyond the defects it targets, a caller outside its files that must change, a slower or hungrier hot path, an edge case the current code handles that it drops, a schema, migration, dependency or public API change, and behaviour only an external measurement such as a benchmark can confirm'
+const TEST_PATH = /(^|\/)(tests?|__tests__|specs?)\/|[._-](test|spec)s?\.[^/]+$/i
+const DEPENDENCY_PATH = /(^|\/)(package\.json|bun\.lockb?|package-lock\.json|yarn\.lock|pnpm-lock\.yaml|Cargo\.(toml|lock)|go\.(mod|sum)|pyproject\.toml|poetry\.lock|requirements[^/]*\.txt|Gemfile(\.lock)?)$/
 
 const SCOPE_LABEL = {
   uncommitted: 'the work uncommitted at launch',
@@ -173,8 +180,103 @@ const DESIGN_SCHEMA = {
     design: { type: 'string', description: 'For redesign: the replacement, concrete enough to implement on the author\'s version of the file, and which listed findings it makes impossible. Empty for local.' },
     replaces: { type: 'array', items: { type: 'string' }, description: 'For redesign: the shas of the listed fix commits the redesign makes unnecessary. Empty for local.' },
     revalidate: { type: 'string', description: 'For redesign: behaviour the project\'s checks cannot confirm that must be measured again after it, such as a benchmark the author\'s intent cites. Empty when none.' },
+    cons: { type: 'array', items: { type: 'string' }, description: `For redesign: ${COSTS}. Empty only when you looked and found none.` },
+    files: { type: 'array', items: { type: 'string' }, description: 'For redesign: every non-test file, existing or new, the redesign changes, repo-relative. Empty for local.' },
   },
-  required: ['verdict', 'reason', 'design', 'replaces', 'revalidate'],
+  required: ['verdict', 'reason', 'design', 'replaces', 'revalidate', 'cons', 'files'],
+}
+
+const CONS_SCHEMA = {
+  type: 'object',
+  properties: {
+    cons: { type: 'array', items: { type: 'string' }, description: 'Each cost you verified, with the code it rests on. Empty only when you looked and found none.' },
+  },
+  required: ['cons'],
+}
+
+const CHECK_SCHEMA = {
+  type: 'object',
+  properties: {
+    passed: { type: 'boolean' },
+    failures: { type: 'array', items: { type: 'object', properties: { file: { type: 'string' }, message: { type: 'string' } }, required: ['file', 'message'] } },
+  },
+  required: ['passed', 'failures'],
+}
+
+const REDESIGN_SCHEMA = {
+  type: 'object',
+  properties: {
+    done: { type: 'boolean', description: 'Whether the redesign is in the tree and the checks you ran pass.' },
+    reason: { type: 'string', description: 'When not done, why, in one sentence.' },
+  },
+  required: ['done', 'reason'],
+}
+
+const COMMIT_SCHEMA = {
+  type: 'object',
+  properties: {
+    commitSha: { type: ['string', 'null'] },
+    clean: { type: 'boolean', description: 'Whether your final `git status --porcelain --untracked-files=all` printed nothing.' },
+  },
+  required: ['commitSha', 'clean'],
+}
+
+function consPrompt(proposal) {
+  return `${CONTEXT}
+
+${READ_ONLY}
+
+You are the SKEPTIC of a redesign that will be applied without asking the user unless you find a cost. A design reviewer proposed it for ${proposal.file}, whose fixes kept exposing new defects round after round:
+Shared cause: ${proposal.reason}
+Design: ${proposal.design}
+Files it changes: ${proposal.files.join(', ')}
+
+Read the current code, its callers and its tests, and list ${COSTS}. A cost the design shares with the current code is not one.`
+}
+
+function redesignPrompt(proposal) {
+  return `${CONTEXT}
+
+You are implementing a redesign of ${proposal.file} on the current tree, which is clean: everything in it is committed. Its fixes kept exposing new defects round after round because of this shared cause: ${proposal.reason}
+
+Design: ${proposal.design}
+
+Change only these non-test files: ${proposal.files.join(', ')}. Add a test for each defect the design makes impossible that no test covers yet; add tests to new files or append them to existing ones, never edit or delete an existing test: they are the yardstick the redesign is measured by. ${CHECKS ? `Run the project checks relevant to what you touched:\n${CHECKS}` : ''}
+
+Commit nothing; the workflow measures your diff, then commits it or restores the tree.`
+}
+
+function checkPrompt() {
+  return `Run exactly this command:
+
+cd ${shellQuote(ROOT)} && (
+${CHECK_CMD}
+)
+
+For every failure it reports, give the implicated file, relative to the project root, and a one-line message. Edit nothing.`
+}
+
+function redesignCommitPrompt(proposal, paths) {
+  return `${REPO}
+${input.context.trim()}
+
+Run \`${GIT} --literal-pathspecs add -A -- ${paths.map(shellQuote).join(' ')}\`, then \`git commit\` with a message in the project's commit convention, with no attribution lines or trailers, saying ${proposal.file} was redesigned so that this cause of defects goes away: ${proposal.reason}`
+}
+
+function restorePrompt(changes) {
+  const tracked = (changes || []).filter((c) => c.tracked).map((c) => shellQuote(c.path))
+  const untracked = (changes || []).filter((c) => !c.tracked).map((c) => shellQuote(c.path))
+  const steps = changes
+    ? [
+      tracked.length && `${GIT} --literal-pathspecs checkout HEAD -- ${tracked.join(' ')}`,
+      untracked.length && `rm -rf -- ${untracked.join(' ')}`,
+    ].filter(Boolean).join(' && ')
+    : `${GIT} checkout HEAD -- . && git clean -fdq`
+  return `Run exactly this command, then \`git status --porcelain --untracked-files=all\`:
+
+cd ${shellQuote(ROOT)} && ${steps}
+
+Do nothing else. Report no commitSha.`
 }
 
 function designPrompt(file, fixes) {
@@ -686,6 +788,107 @@ async function reviewDesign(round) {
   return verdicts.filter((v) => v.verdict === 'redesign')
 }
 
+const autoRedesigned = new Set()
+
+const REDESIGN_DIFF_SECTIONS = [
+  { name: 'numstat', cmd: `${GIT} diff --no-renames --numstat HEAD` },
+  { name: 'untracked', cmd: `${GIT} ls-files -o --exclude-standard | while IFS= read -r f; do echo "$(wc -l < "$f") $f"; done` },
+]
+
+function parseRedesignDiff(diff) {
+  const changes = []
+  for (const l of diff.numstat) {
+    const m = /^(\d+|-)\t(\d+|-)\t(.+)$/.exec(l)
+    if (!m) return null
+    changes.push({ path: m[3], tracked: true, binary: m[1] === '-', added: +m[1] || 0, deleted: +m[2] || 0 })
+  }
+  for (const l of diff.untracked) {
+    const m = /^(\d+) (.+)$/.exec(l)
+    if (!m) return null
+    changes.push({ path: m[2], tracked: false, binary: false, added: +m[1], deleted: 0 })
+  }
+  return changes
+}
+
+function redesignGate(proposal, changes) {
+  const named = new Set(proposal.files.map((f) => f.replace(/^\.\//, '')))
+  if (!changes.length) return 'the implementer left no change'
+  for (const c of changes) {
+    if (c.binary) return `it changes the binary file ${c.path}`
+    if (DEPENDENCY_PATH.test(c.path)) return `it changes the dependency file ${c.path}`
+    if (TEST_PATH.test(c.path)) {
+      if (c.deleted) return `it edits or deletes lines of the existing test ${c.path}`
+    } else if (!named.has(c.path)) {
+      return `it changes ${c.path}, which the design does not name`
+    }
+  }
+  const net = netLines(changes)
+  return net < 0 ? null : `it adds ${net} net line(s) outside tests, so it is not simpler`
+}
+
+function netLines(changes) {
+  return changes.filter((c) => !TEST_PATH.test(c.path)).reduce((n, c) => n + c.added - c.deleted, 0)
+}
+
+function checkRegressed(baseline, after) {
+  if (after.passed) return null
+  const known = new Set(baseline.failures.map((f) => f.file))
+  const fresh = after.failures.filter((f) => !known.has(f.file))
+  if (baseline.passed || fresh.length || (!after.failures.length && baseline.failures.length)) {
+    return `the check fails where it did not before: ${(fresh.length ? fresh : after.failures).map((f) => `${f.file}: ${f.message}`).join('; ') || 'with no file named'}`
+  }
+  return null
+}
+
+async function runCheck(label) {
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    const r = await run(checkPrompt(), { label: `${label}.${attempt}`, phase: 'Design', schema: CHECK_SCHEMA, ...CHECK_OPTS })
+    if (r) return r
+  }
+  return null
+}
+
+function autoRedesignBlocker(proposal) {
+  if (!CHECK_CMD) return 'no checkCmd can verify it'
+  if (proposal.cons.length) return `the design reviewer lists its costs: ${proposal.cons.join('; ')}`
+  if (proposal.revalidate.trim()) return `it needs measuring again: ${proposal.revalidate.trim()}`
+  if (!proposal.files.length) return 'it names no file to change'
+  const again = proposal.files.find((f) => autoRedesigned.has(f))
+  if (again) return `${again} was already redesigned automatically in this run`
+  return null
+}
+
+async function autoRedesign(round, proposal) {
+  const blocker = autoRedesignBlocker(proposal)
+  if (blocker) return { applied: false, why: blocker }
+  const [skeptic, baseline] = await parallel([
+    () => run(consPrompt(proposal), { label: `redesign skeptic ${proposal.file} @${round}`, phase: 'Design', schema: CONS_SCHEMA, ...DESIGN_OPTS }),
+    () => runCheck(`check:before redesign @${round}`),
+  ])
+  if (!skeptic) return { applied: false, why: 'the skeptic died' }
+  if (skeptic.cons.length) return { applied: false, why: `the skeptic found costs: ${skeptic.cons.join('; ')}` }
+  if (!baseline) return { applied: false, why: 'the check before the redesign could not run' }
+
+  const impl = await run(redesignPrompt(proposal), { label: `redesign ${proposal.file} @${round}`, phase: 'Design', ...REDESIGN_OPTS, schema: REDESIGN_SCHEMA })
+  const { value: diff, error: diffError } = await runCopy(REDESIGN_DIFF_SECTIONS, 'the redesign\'s changes, with line counts', `redesign diff @${round}`, 'Design', PREPARE_OPTS)
+  const changes = diff && parseRedesignDiff(diff)
+  let why = !impl ? 'the implementer died' : !impl.done ? `the implementer gave up: ${impl.reason}` : !changes ? `its diff could not be read: ${diffError || 'unparsable lines'}` : redesignGate(proposal, changes)
+  if (!why) {
+    const after = await runCheck(`check:after redesign @${round}`)
+    why = after ? checkRegressed(baseline, after) : 'the check after the redesign could not run'
+  }
+
+  const paths = (changes || []).map((c) => c.path)
+  if (why) {
+    const r = await run(restorePrompt(changes), { label: `restore after redesign @${round}`, phase: 'Design', schema: COMMIT_SCHEMA, ...CHECK_OPTS })
+    return { applied: false, why, dirty: !r || !r.clean ? (paths.length ? paths : ['(redesign restore failed: run git status)']) : [] }
+  }
+  const commit = await run(redesignCommitPrompt(proposal, paths), { label: `commit redesign @${round}`, phase: 'Design', schema: COMMIT_SCHEMA, ...COMMIT_OPTS })
+  const sha = commit && /^[0-9a-f]{7,64}$/.test(commit.commitSha || '') ? commit.commitSha : null
+  if (!sha || !commit.clean) return { applied: false, why: 'its commit agent did not commit it cleanly', dirty: paths }
+  return { applied: true, commitSha: sha, files: paths, netLines: netLines(changes) }
+}
+
 function trimmedReview(review) {
   return {
     finderFailures: review.finderFailures,
@@ -820,11 +1023,24 @@ for (let round = 1; launch && !stopReason && round <= MAX_ROUNDS; round++) {
   }
   const redesigns = await reviewDesign(round)
   if (redesigns.length) {
-    await triaged
-    stopReason = 'redesign-suggested'
-    stopDetail = `round ${round}: the design review proposes redesigning ${redesigns.map((r) => r.file).join(', ')}, fixed in each of rounds ${round - CHURN_ROUNDS + 1} to ${round}`
-    log(`stopping: ${stopDetail}`)
-    break
+    const auto = redesigns.length === 1
+      ? await autoRedesign(round, redesigns[0])
+      : { applied: false, why: 'several files need a redesign at once' }
+    for (const r of redesigns) r.auto = auto
+    if (auto.applied) {
+      for (const f of redesigns[0].files) autoRedesigned.add(f)
+      for (const f of auto.files) cleanStreak.delete(f)
+      allFixes.push({ round, id: 'redesign', files: auto.files })
+      reasons.unshift(`the redesign of ${redesigns[0].file} landed automatically as ${auto.commitSha.slice(0, 9)}, so later rounds review it`)
+      log(`round ${round}: ${reasons[0]}, ${auto.netLines} net line(s) outside tests`)
+    } else {
+      await triaged
+      for (const p of auto.dirty || []) allPossiblyDirty.add(p)
+      stopReason = auto.dirty?.length ? 'possibly-dirty' : 'redesign-suggested'
+      stopDetail = `round ${round}: the design review proposes redesigning ${redesigns.map((r) => r.file).join(', ')}, fixed in each of rounds ${round - CHURN_ROUNDS + 1} to ${round}; not applied automatically because ${auto.why}${auto.dirty?.length ? ', and the tree may be dirty' : ''}`
+      log(`stopping: ${stopDetail}`)
+      break
+    }
   }
   if (reasons.length) {
     backgroundTriages.push(triaged)
