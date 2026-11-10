@@ -30,6 +30,7 @@ Read each result by the skill's own report rules. **Hold** the MR and ask the us
 - A finding left `not_fixed` needs a design choice.
 - A `MUST KILL` refactor is reported for the user.
 - An encoding is listed as unenforced.
+- The debt review lists a decision.
 
 When the user accepts a `redesign-suggested` proposal, drop the loop commits it `replaces`, implement it on the author's version, revalidate what it names, squash the branch, and rerun merge-ready with scope `branch`, not from the last run's HEAD: the rest of the branch was reviewed against code the redesign removed.
 

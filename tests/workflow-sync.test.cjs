@@ -58,3 +58,10 @@ test('merge-ready.mjs and simplify.mjs share one comment token pattern', () => {
     constant('simplify-workflow/simplify.mjs', 'COMMENT_TOKEN'),
   )
 })
+
+test('merge-ready.mjs hunts debt with bullets of mr-rebase-review/SKILL.md step 5, verbatim', () => {
+  const skillLines = new Set(read('mr-rebase-review/SKILL.md').split('\n').map((line) => line.trim()))
+  for (const bullet of constant('merge-ready-workflow/merge-ready.mjs', 'DEBT_HUNT').split('\n')) {
+    assert.ok(skillLines.has(bullet), `mr-rebase-review/SKILL.md has no line ${JSON.stringify(bullet)}`)
+  }
+})

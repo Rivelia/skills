@@ -26,13 +26,13 @@ Bring one MR up to date with its target, prove the rebase lost nothing, judge th
 
 5. **Review the MR.** Weigh `git diff origin/<target>...HEAD` against the spec: is it good for the codebase, is it over-engineered, does it leave debt? Hunt for:
    - abstraction with no caller yet, built for a consumer that may never take that shape;
-   - two paths for one concern that can **drift** (the port log is evidence: a change that had to land in two places will drift again);
+   - two paths for one concern that can **drift**, including new code beside existing code that already does the job;
    - patterns the MR applies inconsistently within itself;
    - defensive code for cases no caller can reach;
    - behaviour that contradicts a decision in the spec;
    - what is genuinely good: fixed bugs, tests, rules now held in one place.
 
-   Every point names its file and function. Done when every file the MR adds or rewrites has been weighed.
+   The port log is evidence of drift: a change that had to land in two places will drift again. Every point names its file and function. Done when every file the MR adds or rewrites has been weighed.
 
 6. **Report and stop.**
    - **Rebase**: old base to new head (or "already current"), the port log, tests added, check/tests/lint results.

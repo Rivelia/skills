@@ -1,6 +1,6 @@
 export const meta = {
   name: 'merge-ready',
-  description: 'Open with a comment pass over the scope, then repeat the adversarial code review over it, each round\'s finders re-scouted over the files not yet clean for two rounds, until a round fixes nothing medium or higher that changes production behaviour and fewer than half its finders reported a medium-or-higher fix, confirmed by a round over the full scope that only a high-or-higher fix or failure reopens, or until a design review of a file fixed in three rounds in a row proposes a redesign that cannot land on its own; then simplify the same scope with the comment flags on every round\'s fixes as seeds, strip what simplify wrote, and review the reshapes once',
+  description: 'Open with a comment pass over the scope, then repeat the adversarial code review over it, each round\'s finders re-scouted over the files not yet clean for two rounds, until a round fixes nothing medium or higher that changes production behaviour and fewer than half its finders reported a medium-or-higher fix, confirmed by a round over the full scope that only a high-or-higher fix or failure reopens, or until a design review of a file fixed in three rounds in a row proposes a redesign that cannot land on its own; then weigh the whole change for debt and simplify the same scope with the comment flags on every round\'s fixes and the debt refactors as seeds, strip what simplify wrote, and review the reshapes once',
   phases: [
     { title: 'Prepare', detail: 'Sonnet runs the command listing the files in scope', model: 'sonnet' },
     { title: 'Comments', detail: 'the no-comments workflow (no-comments.mjs): full before round 1 and after simplify, flags over every round\'s fixes before simplify, delete-only after the closing review' },
@@ -8,6 +8,7 @@ export const meta = {
     { title: 'Review', detail: 'the adversarial-review workflow (review.mjs) over the round\'s dimensions' },
     { title: 'Triage', detail: 'Opus classifies each fixed medium-or-higher finding (high-or-higher in a confirmation round) by the kinds of change in its hunks; a production kind means another round; runs beside the next round when the finders already justify one; otherwise the loop waits for it before deciding whether to stop', model: 'opus' },
     { title: 'Design', detail: 'Opus at high effort asks, of a file that took a production fix in each of three rounds in a row, whether one redesign removes the whole family of defects; a redesign that claims no cost, survives a skeptic, adds lines only to tests and named files, shrinks them and keeps the check passing lands and the loop goes on; any other stops it', model: 'opus' },
+    { title: 'Debt', detail: 'once the loop converges, Opus at high effort weighs the whole change for debt, beside the comment flags pass: refactors that keep behaviour become simplify seeds, the rest decisions for the user', model: 'opus' },
     { title: 'Simplify', detail: 'the simplify-converge workflow (simplify.mjs) over the same scope, which computes its own file lists and commits its changes' },
   ],
 }
@@ -296,9 +297,61 @@ Read each fix with \`git show <sha>\`.${history}
 Decide whether these defects share a cause in how the code represents or divides its work, so that each patch exposes the next: structured data turned into text and parsed back, state split across flags that must agree, a seam placed where the data has none. Answer redesign when a different design makes the whole family impossible, local when the defects are independent and merely share a file. The behaviour the author's intent states is settled; the mechanism that delivers it is yours to replace.`
 }
 
+const authorNote = () => `The author's note on what the diff deliberately does, verbatim:\n<<<\n${INTENT_NOTE}\n>>>`
+
+const DEBT_HUNT = `- abstraction with no caller yet, built for a consumer that may never take that shape;
+- two paths for one concern that can **drift**, including new code beside existing code that already does the job;
+- patterns the MR applies inconsistently within itself;
+- defensive code for cases no caller can reach;`
+
+const DEBT_SCHEMA = {
+  type: 'object',
+  properties: {
+    refactors: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          file: { type: 'string', description: 'Repo-relative path of the main file to change.' },
+          symbol: { type: 'string' },
+          description: { type: 'string', description: 'The debt, and the change that removes it without changing behaviour, concrete enough to implement; name every other file it touches.' },
+        },
+        required: ['file', 'symbol', 'description'],
+      },
+    },
+    decisions: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          title: { type: 'string' },
+          file: { type: 'string' },
+          line: { type: 'integer' },
+          description: { type: 'string', description: 'The debt and what it costs, with the code it rests on.' },
+          direction: { type: 'string', description: 'The change you recommend, and what it changes in behaviour.' },
+        },
+        required: ['title', 'file', 'line', 'description', 'direction'],
+      },
+    },
+  },
+  required: ['refactors', 'decisions'],
+}
+
+function debtPrompt() {
+  return `${CONTEXT}
+
+${READ_ONLY}
+${INTENT_NOTE ? `\n${authorNote()}\n` : ''}
+You are the DEBT REVIEWER of a merge request whose review rounds have converged. Their finders hunted defects one slice at a time; none weighed the change as a whole. Read the whole diff (\`git --literal-pathspecs diff ${BASE}\`) and the code around it, and judge whether it is good for the codebase, over-engineered, or leaves debt. Hunt for:
+${DEBT_HUNT}
+Search the codebase beyond the diff for code that already does what the diff adds.
+
+Report a change that keeps behaviour as a refactor, and one that changes behaviour as a decision for the user. Every point names its file and symbol, and rests on code you read. An empty answer is valid.`
+}
+
 function scoutIntentText() {
   const parts = []
-  if (INTENT_NOTE) parts.push(`The author's note on what the diff deliberately does, verbatim:\n<<<\n${INTENT_NOTE}\n>>>`)
+  if (INTENT_NOTE) parts.push(authorNote())
   if (LOOP_START) {
     const end = LOOP_START.slice(0, 9)
     if (!LOOP_START.startsWith(BASE) && !BASE.startsWith(LOOP_START)) {
@@ -1071,7 +1124,16 @@ if (agentLimit && stopReason !== 'converged') {
   stopReason = 'agent-limit'
 }
 
+async function reviewDebt() {
+  if (!BASE) return { ran: false, skipped: 'a codebase scope has no change to weigh as a whole', refactors: [], decisions: [] }
+  const r = await run(debtPrompt(), { label: 'debt review', phase: 'Debt', schema: DEBT_SCHEMA, ...DESIGN_OPTS })
+  if (!r) return { ran: false, error: 'the debt reviewer died', refactors: [], decisions: [] }
+  log(`debt review: ${r.refactors.length} refactor(s) for simplify, ${r.decisions.length} decision(s) for the user`)
+  return { ran: true, refactors: r.refactors, decisions: r.decisions }
+}
+
 let seedsComments = null
+let debtReview = { ran: false, skipped: `the review loop ended on ${stopReason}`, refactors: [], decisions: [] }
 let simplify
 let afterSimplifyComments = null
 let closingReview = { ran: false, skipped: null, error: null, files: [], review: null }
@@ -1083,7 +1145,11 @@ if (stopReason !== 'converged') {
   log(`simplify skipped: the review loop ended on ${stopReason}`)
 } else {
   phase('Comments')
-  const sp = await commentPass('flags', allFixes.flatMap((f) => f.files || []), passBase, 'seeds')
+  const [sp, debt] = await parallel([
+    () => commentPass('flags', allFixes.flatMap((f) => f.files || []), passBase, 'seeds'),
+    () => reviewDebt(),
+  ])
+  debtReview = debt
   seedsComments = sp.result
   const spFailure = commentFailure(sp)
   if (spFailure) {
@@ -1092,7 +1158,7 @@ if (stopReason !== 'converged') {
   } else {
     if (sp.result?.head) passBase = sp.result.head
     phase('Simplify')
-    const simplifyArgs = { scope: SCOPE, root: ROOT, pruneExts: input.pruneExts, excludePattern: EXCLUDE_PATTERN, skipComments: true, seeds: sp.result ? sp.result.seeds : [] }
+    const simplifyArgs = { scope: SCOPE, root: ROOT, pruneExts: input.pruneExts, excludePattern: EXCLUDE_PATTERN, skipComments: true, seeds: [...(sp.result ? sp.result.seeds : []), ...debt.refactors.map((r) => ({ kind: 'debt', ...r }))] }
     if (BASE) simplifyArgs.base = BASE
     if (CHECK_CMD) simplifyArgs.checkCmd = CHECK_CMD
     if (MODEL) simplifyArgs.applyModel = MODEL
@@ -1191,6 +1257,7 @@ return {
   designReviews,
   possiblyDirty: [...allPossiblyDirty],
   seedsComments,
+  debtReview,
   simplify,
   afterSimplifyComments,
   closingReview,

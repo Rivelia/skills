@@ -42,8 +42,8 @@ if (!input.skipComments && (typeof input.noCommentsScript !== 'string' || !input
   throw new Error('noCommentsScript: the absolute path to no-comments.mjs is required unless skipComments is set')
 }
 if (input.seeds !== undefined && (!input.skipComments || !Array.isArray(input.seeds)
-  || input.seeds.some((x) => !x || !['must-kill', 'constraint'].includes(x.kind) || typeof x.file !== 'string' || typeof x.description !== 'string'))) {
-  throw new Error('seeds: [{kind: "must-kill" | "constraint", file, symbol, description}] from a flags-mode comment pass, only with skipComments')
+  || input.seeds.some((x) => !x || !['must-kill', 'constraint', 'debt'].includes(x.kind) || typeof x.file !== 'string' || typeof x.description !== 'string'))) {
+  throw new Error('seeds: [{kind: "must-kill" | "constraint" | "debt", file, symbol, description}] from a flags-mode comment pass or a debt review, only with skipComments')
 }
 if (input.excludePattern !== undefined && (typeof input.excludePattern !== 'string' || !input.excludePattern.trim() || input.excludePattern.includes("'"))) {
   throw new Error('excludePattern: a non-empty extended regex with no single quote (it is embedded in single quotes in a shell command) when given; omit it to keep the default')
@@ -796,12 +796,12 @@ Report in \`applied\` only the changes you actually made, every file you created
 function seedJudgePrompt(list) {
   return `${REPO}
 
-You are the independent gatekeeper for the refactors a comment pass asked for. It deleted comments that excused surprising code and flagged the code to reshape (must-kill), and deleted comments claiming a constraint, to be enforced in code instead (constraint). ${DELETED_COMMENT_HINT}
+You are the independent gatekeeper for the refactors a comment pass or a debt review asked for. The comment pass deleted comments that excused surprising code and flagged the code to reshape (must-kill), and deleted comments claiming a constraint, to be enforced in code instead (constraint). ${DELETED_COMMENT_HINT} The debt review read the whole change and named debt to remove without changing behaviour (debt).
 
 Seeds (JSON):
 ${JSON.stringify(list.map(({ kind, file, symbol, description }) => ({ kind, file, symbol, description })))}
 
-Approve a must-kill seed when a rename, an extraction, a type or a rearchitecture within scope makes the behaviour obvious without the deleted comment. Approve a constraint seed when a type, a lint rule, a test or a runtime check within scope can enforce the constraint as stated. Reject a seed that reaches beyond the scope (${SCOPE_TEXT}), that cannot be implemented as stated, or that rests on a claim the code contradicts.
+Approve a must-kill seed when a rename, an extraction, a type or a rearchitecture within scope makes the behaviour obvious without the deleted comment. Approve a constraint seed when a type, a lint rule, a test or a runtime check within scope can enforce the constraint as stated. Approve a debt seed when the change it describes removes the debt and keeps behaviour; it may reach the files it names outside the scope. Reject a must-kill or constraint seed that reaches beyond the scope (${SCOPE_TEXT}), and any seed that cannot be implemented as stated or rests on a claim the code contradicts.
 
 Do not edit any files. ${NO_PROJECT_COMMANDS_LINE} ${verdictLine('seed')}`
 }
@@ -809,9 +809,10 @@ Do not edit any files. ${NO_PROJECT_COMMANDS_LINE} ${verdictLine('seed')}`
 function seedApplyPrompt(approved) {
   return `${REPO}
 
-Implement the seeds below, in order. A comment pass flagged each one and an independent judge approved it; ${FAITHFUL_LINE}
+Implement the seeds below, in order. A comment pass or a debt review flagged each one and an independent judge approved it; ${FAITHFUL_LINE}
 - must-kill: reshape the named symbol (rename, extract, type or rearchitect) so the behaviour the deleted comment explained is obvious without prose. Implement the smallest root-cause fix in scope, remove every named workaround, and never bolt on symptom guards.
 - constraint: encode the cheapest enforcement: a type; else a lint rule; else a test; and a runtime check only when none of those can express the constraint.
+- debt: make the change it describes without changing behaviour, in the files it names.
 
 ${DELETED_COMMENT_HINT} ${NO_COMMENTS_LINE} If a seed proves unsafe or impossible once you see the code, skip it and record it in \`failed\` instead of improvising an alternative. ${NO_PROJECT_COMMANDS_LINE} Verify your edits by reading the code.
 
