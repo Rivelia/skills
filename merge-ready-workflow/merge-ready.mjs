@@ -1,12 +1,13 @@
 export const meta = {
   name: 'merge-ready',
-  description: 'Open with a comment pass over the scope, then repeat the adversarial code review over it, each round\'s finders re-scouted over the files not yet clean for two rounds, until a round fixes nothing medium or higher that changes production behaviour and fewer than half its finders reported a medium-or-higher fix, confirmed by a round over the full scope that only a high-or-higher fix or failure reopens; then simplify the same scope with the comment flags on every round\'s fixes as seeds, strip what simplify wrote, and review the reshapes once',
+  description: 'Open with a comment pass over the scope, then repeat the adversarial code review over it, each round\'s finders re-scouted over the files not yet clean for two rounds, until a round fixes nothing medium or higher that changes production behaviour and fewer than half its finders reported a medium-or-higher fix, confirmed by a round over the full scope that only a high-or-higher fix or failure reopens, or until a design review of a file fixed in three rounds in a row proposes a redesign; then simplify the same scope with the comment flags on every round\'s fixes as seeds, strip what simplify wrote, and review the reshapes once',
   phases: [
     { title: 'Prepare', detail: 'Sonnet runs the command listing the files in scope', model: 'sonnet' },
     { title: 'Comments', detail: 'the no-comments workflow (no-comments.mjs): full before round 1 and after simplify, flags over every round\'s fixes before simplify, delete-only after the closing review' },
     { title: 'Scout', detail: 'the session model (or args.model) at medium effort designs the finder dimensions afresh for the round' },
     { title: 'Review', detail: 'the adversarial-review workflow (review.mjs) over the round\'s dimensions' },
     { title: 'Triage', detail: 'Opus classifies each fixed medium-or-higher finding (high-or-higher in a confirmation round) by the kinds of change in its hunks; a production kind means another round; runs beside the next round when the finders already justify one; otherwise the loop waits for it before deciding whether to stop', model: 'opus' },
+    { title: 'Design', detail: 'Opus at high effort asks, of a file that took a production fix in each of three rounds in a row, whether one redesign removes the whole family of defects; a redesign stops the loop', model: 'opus' },
     { title: 'Simplify', detail: 'the simplify-converge workflow (simplify.mjs) over the same scope, which computes its own file lists and commits its changes' },
   ],
 }
@@ -17,6 +18,7 @@ const atOrAbove = (threshold) => (f) => SEVERITIES.indexOf(f.severity) >= SEVERI
 const canJustifyAnotherRound = atOrAbove('medium')
 const MAX_ROUNDS = 25
 const QUIET_ROUNDS = 2
+const CHURN_ROUNDS = 3
 
 const input = typeof args === 'string' ? JSON.parse(args) : args
 
@@ -80,6 +82,7 @@ const commentCandidates = (files) => [...new Set(files)].filter((f) => COMMENT_E
 
 const SCOUT_OPTS = { ...(MODEL ? { model: MODEL } : {}), effort: 'medium' }
 const TRIAGE_OPTS = { model: 'opus', effort: 'medium' }
+const DESIGN_OPTS = { model: 'opus', effort: 'high' }
 
 const SCOPE_LABEL = {
   uncommitted: 'the work uncommitted at launch',
@@ -160,6 +163,35 @@ const TRIAGE_SCHEMA = {
     },
   },
   required: ['verdicts'],
+}
+
+const DESIGN_SCHEMA = {
+  type: 'object',
+  properties: {
+    verdict: { type: 'string', enum: ['local', 'redesign'] },
+    reason: { type: 'string', description: 'For redesign: the cause the defects share. For local: why they are independent.' },
+    design: { type: 'string', description: 'For redesign: the replacement, concrete enough to implement on the author\'s version of the file, and which listed findings it makes impossible. Empty for local.' },
+    replaces: { type: 'array', items: { type: 'string' }, description: 'For redesign: the shas of the listed fix commits the redesign makes unnecessary. Empty for local.' },
+    revalidate: { type: 'string', description: 'For redesign: behaviour the project\'s checks cannot confirm that must be measured again after it, such as a benchmark the author\'s intent cites. Empty when none.' },
+  },
+  required: ['verdict', 'reason', 'design', 'replaces', 'revalidate'],
+}
+
+function designPrompt(file, fixes) {
+  const list = fixes.map((f) => `- round ${f.round}, [${f.severity}] ${f.title} (${f.file}:${f.line}), fixed by ${f.commitSha}`).join('\n')
+  const history = LOOP_START
+    ? ` The author's version is \`git show ${shellQuote(`${LOOP_START.slice(0, 9)}:${file}`)}\`; the loop's changes to it, \`git --literal-pathspecs diff ${LOOP_START.slice(0, 9)} HEAD -- ${shellQuote(file)}\`.`
+    : ''
+  return `${CONTEXT}
+
+${READ_ONLY}
+${scoutIntentText()}
+You are the DESIGN REVIEWER of a looping adversarial code review. Every round, finders review the code as it stands and implementers make the smallest change that closes each finding, so no one sees the history. ${file} took a fix that changed production behaviour in each of the last ${CHURN_ROUNDS} rounds:
+${list}
+
+Read each fix with \`git show <sha>\`.${history}
+
+Decide whether these defects share a cause in how the code represents or divides its work, so that each patch exposes the next: structured data turned into text and parsed back, state split across flags that must agree, a seam placed where the data has none. Answer redesign when a different design makes the whole family impossible, local when the defects are independent and merely share a file. The behaviour the author's intent states is settled; the mechanism that delivers it is yours to replace.`
 }
 
 function scoutIntentText() {
@@ -616,6 +648,44 @@ async function runTriage(round, candidates, findings, threshold) {
   return triage
 }
 
+const triages = new Map()
+const designReviews = []
+const designReviewedAt = new Map()
+
+function fixesAtThreshold(entry, productionOnly) {
+  const production = new Set(entry.triage?.productionIds || [])
+  return (entry.review?.findings || []).filter((f) => f.outcome === 'fixed'
+    && atOrAbove(entry.decision.threshold)(f)
+    && (!productionOnly || production.has(f.id)))
+}
+
+function churnedFiles(window, productionOnly) {
+  const perRound = window.map((e) => new Set(fixesAtThreshold(e, productionOnly).map((f) => f.file)))
+  return [...perRound[0]].filter((file) => perRound.every((s) => s.has(file))
+    && !(designReviewedAt.get(file) >= window[0].round))
+}
+
+async function reviewDesign(round) {
+  const window = rounds.slice(-CHURN_ROUNDS)
+  if (window.length < CHURN_ROUNDS || window.some((e, k) => !e.review || e.round !== round - CHURN_ROUNDS + 1 + k)) return []
+  if (!churnedFiles(window, false).length) return []
+  await Promise.all(window.map((e) => triages.get(e.round)))
+  const files = churnedFiles(window, true)
+  if (!files.length) return []
+  phase('Design')
+  log(`round ${round}: ${files.join(', ')} took a production fix in each of rounds ${window[0].round} to ${round}; a design review checks for a shared cause`)
+  const verdicts = await parallel(files.map((file) => async () => {
+    designReviewedAt.set(file, round)
+    const fixes = window.flatMap((e) => fixesAtThreshold(e, true).filter((f) => f.file === file).map((f) => ({ round: e.round, ...f })))
+    const v = await run(designPrompt(file, fixes), { label: `design ${file} @${round}`, phase: 'Design', schema: DESIGN_SCHEMA, ...DESIGN_OPTS })
+    const record = { round, file, findings: fixes.map((f) => `${f.round}.${f.id}`), ...(v || { verdict: null, failed: true }) }
+    designReviews.push(record)
+    log(`round ${round}: design review of ${file}: ${v ? v.verdict : 'the agent died, so the loop goes on'}`)
+    return record
+  }))
+  return verdicts.filter((v) => v.verdict === 'redesign')
+}
+
 function trimmedReview(review) {
   return {
     finderFailures: review.finderFailures,
@@ -737,6 +807,7 @@ for (let round = 1; launch && !stopReason && round <= MAX_ROUNDS; round++) {
       reasons.unshift(`${triage.productionIds.length} ${threshold}-or-higher fix(es) changed production behaviour (#${triage.productionIds.join(', #')})`)
     }
   })
+  triages.set(round, triaged)
   Object.assign(excludedKindsTable, review.excludedKinds)
   entry.review = trimmedReview(review)
 
@@ -745,6 +816,14 @@ for (let round = 1; launch && !stopReason && round <= MAX_ROUNDS; round++) {
     stopReason = 'possibly-dirty'
     stopDetail = `round ${round}: a cleanup after an implementer could not restore ${review.possiblyDirty.join(', ')}`
     log(`round ${round}: stopping, the tree may hold partial hunks`)
+    break
+  }
+  const redesigns = await reviewDesign(round)
+  if (redesigns.length) {
+    await triaged
+    stopReason = 'redesign-suggested'
+    stopDetail = `round ${round}: the design review proposes redesigning ${redesigns.map((r) => r.file).join(', ')}, fixed in each of rounds ${round - CHURN_ROUNDS + 1} to ${round}`
+    log(`stopping: ${stopDetail}`)
     break
   }
   if (reasons.length) {
@@ -893,6 +972,7 @@ return {
   openingComments,
   openingCommentsSkipped,
   rounds,
+  designReviews,
   possiblyDirty: [...allPossiblyDirty],
   seedsComments,
   simplify,

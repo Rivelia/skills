@@ -31,6 +31,8 @@ Read each result by the skill's own report rules. **Hold** the MR and ask the us
 - A `MUST KILL` refactor is reported for the user.
 - An encoding is listed as unenforced.
 
+When the user accepts a `redesign-suggested` proposal, drop the loop commits it `replaces`, implement it on the author's version, revalidate what it names, squash the branch, and rerun merge-ready with scope `branch`, not from the last run's HEAD: the rest of the branch was reviewed against code the redesign removed.
+
 Apply a confirmed `not_fixed` finding yourself when it comes with a concrete plan, then run the checks it names. Frontend changes get the project's browser verification before the push (see AGENTS.md).
 
 ## 4. Push
