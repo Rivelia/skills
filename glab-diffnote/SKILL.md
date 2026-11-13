@@ -16,7 +16,7 @@ Current glab rejects a bracketed field name such as `-f position[position_type]=
    - a removed (`-`) line takes `old_line` only
    - an unchanged context line inside a hunk takes both `old_line` and `new_line`
    - an unchanged line outside every hunk also takes both `old_line` and `new_line`, which differ by the net count of lines the hunks above it add; GitLab unfolds the diff to show it
-3. Write the JSON body to a scratch file outside the repo with the Write tool, so the checkout stays clean, then POST it with `--input`. Never assemble the JSON inline in a shell command. Review prose routinely contains apostrophes, and inside a single-quoted shell string an odd count kills the command while an even count silently mangles the note via word-splitting and glob expansion.
+3. Write the JSON body to a scratch file outside the repo with a file-writing tool, so the checkout stays clean, then POST it with `--input`. Never assemble the JSON inline in a shell command. Review prose routinely contains apostrophes, and inside a single-quoted shell string an odd count kills the command while an even count silently mangles the note via word-splitting and glob expansion.
 
    `/tmp/payload.json`:
 

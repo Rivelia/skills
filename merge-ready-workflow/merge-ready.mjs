@@ -471,7 +471,7 @@ function copyPrompt(sections, what) {
   const ranges = `LC_ALL=C awk -v max=${CHUNK_BYTES} '{ l = length($0) + 1; if (n && b + l > max) { print s, NR - 1; n = 0; b = 0 } if (!n) s = NR; n++; b += l } END { if (n) print s, NR }' "$f"`
   return `${copyIntro(what)} A long output comes back cut or miscopied, so the command saves the output to a file, prints its path on a \`::file::\` line, numbers the output's lines into parts of at most ${CHUNK_BYTES} bytes, prints one \`::part::\` line per part (first line, last line, cksum), then the first part itself; other helpers fetch the remaining parts from the file.
 
-Run exactly this shell command via Bash, unmodified, as a single call:
+Run exactly this shell command, unmodified, as a single call:
 
 f=$(mktemp /tmp/merge-ready-copy.XXXXXX) && ${copyBody(sections)} > "$f" && r=$(${ranges}) && echo "::file:: $f" && echo "$r" | while read -r s e; do echo "::part:: $s $e $(sed -n "$s,\${e}p" "$f" | cksum)"; done && sed -n "$(echo "$r" | head -n 1 | tr ' ' ',')p" "$f"
 
@@ -482,7 +482,7 @@ function chunkPrompt(file, what, start, end) {
   const slice = `sed -n '${start},${end}p' ${shellQuote(file)}`
   return `${copyIntro(what)} A long output comes back cut or miscopied, so another helper saved it to a file and it is fetched in parts; this part is lines ${start} to ${end}, after a \`::part::\` line carrying their cksum.
 
-Run exactly this shell command via Bash, unmodified, as a single call:
+Run exactly this shell command, unmodified, as a single call:
 
 echo "::part:: ${start} ${end} $(${slice} | cksum)"; ${slice}
 

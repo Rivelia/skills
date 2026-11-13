@@ -15,7 +15,7 @@ An argument is an MR: `!988`, `988` or its URL. With no argument, take the MR wh
 
 ## 2. Give each MR a worktree
 
-An MR whose source branch the session's directory has checked out runs there, in place. Any other MR gets its own worktree at `origin/<source_branch>`, on a local branch tracking it, set up with the project's command (AGENTS.md names it). A worktree session can't do that: the desktop app blocks it, and its workflows' agents, from writing to any other worktree, so tell the user to start those MRs from a session without one. Push with `git push origin HEAD:<source_branch>`: another session's worktree may hold the branch itself.
+An MR whose source branch the session's directory has checked out runs there, in place. Any other MR gets its own worktree at `origin/<source_branch>`, on a local branch tracking it, set up with the project's command (AGENTS.md names it). A session started in a worktree may not be able to: some harnesses block it, and its workflows' agents, from writing to any other worktree, so tell the user to start those MRs from a session without one. Push with `git push origin HEAD:<source_branch>`: another session's worktree may hold the branch itself.
 
 If `detailed_merge_status` is `need_rebase` or `conflict`, rebase onto the target branch first. When resolving a conflict needs a judgement call, ask the user.
 

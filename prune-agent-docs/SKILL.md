@@ -5,7 +5,7 @@ argument-hint: "[<repo-path>]"
 disable-model-invocation: true
 ---
 
-Prune a repo's **agent docs** down to what an agent cannot work out alone. The evidence is **blind probes**: headless `claude -p` runs in a copy of the repo with the docs removed. They run outside the Agent tool because Claude Code injects `AGENTS.md`/`CLAUDE.md` into subagents. Run end to end without asking; the branch is the review point.
+Prune a repo's **agent docs** down to what an agent cannot work out alone. The evidence is **blind probes**: headless `claude -p` runs in a copy of the repo with the docs removed. They run outside subagents because the harness injects `AGENTS.md`/`CLAUDE.md` into them. Run end to end without asking; the branch is the review point.
 
 The repo is the argument, else the working directory. `$SKILL` is this skill's folder; `$WORK` is `/tmp/prune-<repo-name>`, emptied before step 1.
 
