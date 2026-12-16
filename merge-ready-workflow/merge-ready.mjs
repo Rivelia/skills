@@ -4,7 +4,7 @@ export const meta = {
   phases: [
     { title: 'Prepare', detail: 'Sonnet runs the command listing the files in scope', model: 'sonnet' },
     { title: 'Comments', detail: 'the no-comments workflow (no-comments.mjs): full before round 1 and after simplify, flags over every round\'s fixes before simplify, delete-only after the closing review' },
-    { title: 'Scout', detail: 'the session model (or args.model) at medium effort designs the finder dimensions afresh for the round' },
+    { title: 'Scout', detail: 'Opus (or args.model) at medium effort designs the finder dimensions afresh for the round' },
     { title: 'Review', detail: 'the adversarial-review workflow (review.mjs) over the round\'s dimensions' },
     { title: 'Triage', detail: 'Opus classifies each fixed medium-or-higher finding (high-or-higher in a confirmation round) by the kinds of change in its hunks; a production kind means another round; runs beside the next round when the finders already justify one; otherwise the loop waits for it before deciding whether to stop', model: 'opus' },
     { title: 'Design', detail: 'Opus at high effort asks, of a file that took a production fix in each of three rounds in a row, whether one redesign removes the whole family of defects; a redesign that claims no cost, survives a skeptic, adds lines only to tests and named files, shrinks them and keeps the check passing lands and the loop goes on; any other stops it', model: 'opus' },
@@ -72,7 +72,7 @@ const SCOPE = input.scope
 const CHECKS = input.checks ? input.checks.trim() : null
 const CHECK_CMD = input.checkCmd ? input.checkCmd.trim() : null
 const INTENT_NOTE = input.intent ? input.intent.trim() : null
-const MODEL = input.model ? input.model.trim() : undefined
+const MODEL = input.model ? input.model.trim() : 'opus'
 
 const DEFAULT_EXCLUDE = '(^|/)(node_modules|vendor|third_party|dist|build|target|generated)/|\\.min\\.|(^|/)(package-lock\\.json|yarn\\.lock|pnpm-lock\\.yaml|Cargo\\.lock|poetry\\.lock|go\\.sum)$|\\.(json|jsonl|csv|tsv|md|mdx|lock|snap|svg|png|jpe?g|gif|ico|webp|pdf|woff2?|ttf|otf|eot|zip|gz|wasm|so|dylib|dll|exe|bin|jar|war|class|o|a|obj|lib|pyc|tar|tgz|bz2|xz|zst|7z|rar|mp3|mp4|wav|ogg|webm|mov|avi|bmp|tiff?|avif|heic|svgz|docx|xlsx|pptx|db|sqlite|parquet|pkl|npy|flac|mkv|ttc|whl|apk|dmg|iso|rst)$'
 const COMMENT_TOKEN = '//|/\\*|\\(\\*|<!--|#|--|"""|[[:space:]];'
@@ -81,10 +81,10 @@ const EXCLUDE_RE = new RegExp(EXCLUDE_PATTERN, input.excludePattern ? '' : 'i')
 const COMMENT_EXTS = input.pruneExts.map((e) => (e.startsWith('.') ? e : `.${e}`))
 const commentCandidates = (files) => [...new Set(files)].filter((f) => COMMENT_EXTS.some((e) => f.endsWith(e)) && !EXCLUDE_RE.test(f)).sort()
 
-const SCOUT_OPTS = { ...(MODEL ? { model: MODEL } : {}), effort: 'medium' }
+const SCOUT_OPTS = { model: MODEL, effort: 'medium' }
 const TRIAGE_OPTS = { model: 'opus', effort: 'medium' }
 const DESIGN_OPTS = { model: 'opus', effort: 'high' }
-const REDESIGN_OPTS = { ...(MODEL ? { model: MODEL } : {}), effort: 'high' }
+const REDESIGN_OPTS = { model: MODEL, effort: 'high' }
 const CHECK_OPTS = { model: 'haiku', effort: 'low' }
 const COMMIT_OPTS = { model: 'sonnet', effort: 'low' }
 
@@ -707,7 +707,7 @@ let stopReason = null
 let stopDetail = null
 const excludedKindsTable = {}
 
-log(`scope ${SCOPE}${BASE ? ` against ${BASE.slice(0, 8)}` : ''}, a comment pass, then up to ${MAX_ROUNDS} review round(s), scout and implementers on ${MODEL || 'the session model'}, simplify afterwards`)
+log(`scope ${SCOPE}${BASE ? ` against ${BASE.slice(0, 8)}` : ''}, a comment pass, then up to ${MAX_ROUNDS} review round(s), scout and implementers on ${MODEL}, simplify afterwards`)
 
 phase('Prepare')
 const { value: launch, error: prepareError } = await runCopy(PREPARE_SECTIONS, 'the files in scope the review loop starts from', 'prepare', 'Prepare', PREPARE_OPTS)
@@ -747,7 +747,7 @@ async function commentPass(mode, files, base, tag) {
   if (base) commentArgs.base = base
   if (CHECKS) commentArgs.checks = CHECKS
   if (CHECK_CMD && mode === 'full') commentArgs.checkCmd = CHECK_CMD
-  if (MODEL) commentArgs.model = MODEL
+  commentArgs.model = MODEL
   const { result, error } = await runChild(input.noCommentsScript, commentArgs, `${tag} comment pass`)
   if (result) {
     for (const f of [...(result.commit?.files || []), ...(result.fixFiles || [])]) {
@@ -999,7 +999,7 @@ for (let round = 1; launch && !stopReason && round <= MAX_ROUNDS; round++) {
   const reviewArgs = { scope: SCOPE, root: ROOT, dimensions, context: input.context, loopFields: true }
   if (BASE) reviewArgs.base = BASE
   if (CHECKS) reviewArgs.checks = CHECKS
-  if (MODEL) reviewArgs.implementerModel = MODEL
+  reviewArgs.implementerModel = MODEL
   if (LOOP_START) reviewArgs.authorEnd = LOOP_START
   if (INTENT_NOTE) reviewArgs.intent = INTENT_NOTE
   const { result: review, error } = await runChild(input.reviewScript, reviewArgs, 'review workflow')
@@ -1161,7 +1161,7 @@ if (stopReason !== 'converged') {
     const simplifyArgs = { scope: SCOPE, root: ROOT, pruneExts: input.pruneExts, excludePattern: EXCLUDE_PATTERN, skipComments: true, seeds: [...(sp.result ? sp.result.seeds : []), ...debt.refactors.map((r) => ({ kind: 'debt', ...r }))] }
     if (BASE) simplifyArgs.base = BASE
     if (CHECK_CMD) simplifyArgs.checkCmd = CHECK_CMD
-    if (MODEL) simplifyArgs.applyModel = MODEL
+    simplifyArgs.applyModel = MODEL
     const { result, error } = await runChild(input.simplifyScript, simplifyArgs, 'simplify workflow')
     if (!result) {
       simplify = { ran: false, skipped: 'simplify-failed', error, result: null }
@@ -1211,7 +1211,7 @@ if (simplify.ran && simplify.result.commit?.reason === 'the commit agent died') 
         const reviewArgs = { scope: preSimplify ? 'since' : 'codebase', root: ROOT, dimensions, context: input.context, loopFields: true }
         if (preSimplify) reviewArgs.base = preSimplify
         if (CHECKS) reviewArgs.checks = CHECKS
-        if (MODEL) reviewArgs.implementerModel = MODEL
+        reviewArgs.implementerModel = MODEL
         const { result: review, error } = await runChild(input.reviewScript, reviewArgs, 'closing review workflow')
         if (!review) {
           closingReview.error = error
@@ -1245,7 +1245,7 @@ if (!closingReview.ran && !closingReview.skipped) {
 log(`done: ${rounds.length} review round(s), stop reason ${stopReason}, ${allFixes.length} fix(es) in the loop, simplify ${simplify.ran ? 'ran' : `skipped (${simplify.skipped})`}, closing review ${closingReview.ran ? 'ran' : `skipped (${closingReview.skipped})`}`)
 
 return {
-  model: MODEL || null,
+  model: MODEL,
   checksConfigured: CHECKS !== null,
   excludedKinds: excludedKindsTable,
   stopReason,
