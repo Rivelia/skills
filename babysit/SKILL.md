@@ -55,7 +55,7 @@ glab mr approve <iid>
 ```
 
 ```bash
-glab mr merge <iid> --squash --remove-source-branch --auto-merge --sha <pushed sha> -y --squash-message "<MR title>
+glab api --method PUT projects/:id/merge_requests/<iid>/merge -F auto_merge=true -F squash=true -F should_remove_source_branch=true -f sha=<pushed sha> -f squash_commit_message="<MR title>
 
 Changelog: <value>"
 ```
