@@ -2,6 +2,7 @@
 name: merge-ready-workflow
 description: Strips comments over a scope (uncommitted | branch | unpushed | codebase | a commit to start from), then repeats adversarial code review over it until a round fixes too little to justify another, then runs a simplify workflow over the same scope and reviews the refactors the comment passes asked for once more. Use only when the user explicitly asks.
 argument-hint: "<uncommitted|branch|unpushed|codebase|commit> [model]"
+hide-from-subagents: true
 ---
 
 One Workflow opens with a no-comments pass over the scope that strips comments and fixes the code they excused, then runs adversarial review rounds with freshly scouted finder dimensions until a round fixes too little to justify another; then a debt review that weighs the whole change, and the simplify workflow, seeded with the refactors a comment pass flagged on every round's fixes and the debt review's refactors; then a comment pass over what simplify wrote, one review round over every refactor and constraint encoding landed since the last round, and a last pass stripping the comments that review's fixes wrote. Every stage commits its own changes. The mechanics live in [merge-ready.mjs](merge-ready.mjs), and running it needs nothing from inside it; it launches the sibling skills' [review.mjs](../adversarial-review-workflow/review.mjs), [simplify.mjs](../simplify-workflow/simplify.mjs) and [no-comments.mjs](../no-comments/no-comments.mjs), so all three must be installed. You resolve the scope, commit the user's work, describe the project, launch and report.
