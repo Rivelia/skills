@@ -126,19 +126,16 @@ const AUDIT_SCHEMA = {
   required: ['verdict', 'failure', 'restored', 'deletedKeeps', 'mustKills', 'constraints'],
 }
 
-const CHANGED_FILES = { ...STRINGS, description: 'Every file you changed or created.' }
-
 const FIX_SCHEMA = {
   type: 'object',
   properties: {
     shapeSketch: { type: 'string', description: 'Empty when every fix was trivial.' },
-    fixes: objects({ symbol: STRING, description: { type: 'string', description: 'One sentence: what changed.' }, files: STRINGS }),
-    encodings: objects({ constraint: STRING, kind: { type: 'string', enum: ['type', 'lint', 'test', 'runtime-check'] }, where: { type: 'string', description: 'The symbol, rule or test that enforces it.' }, files: STRINGS }),
+    fixes: objects({ symbol: STRING, description: { type: 'string', description: 'One sentence: what changed.' } }),
+    encodings: objects({ constraint: STRING, kind: { type: 'string', enum: ['type', 'lint', 'test', 'runtime-check'] }, where: { type: 'string', description: 'The symbol, rule or test that enforces it.' } }),
     unenforced: objects({ constraint: STRING, file: STRING, sketch: { type: 'string', description: 'The out-of-scope work that would enforce it.' } }),
     open: objects({ item: STRING, reason: STRING }),
-    files: CHANGED_FILES,
   },
-  required: ['shapeSketch', 'fixes', 'encodings', 'unenforced', 'open', 'files'],
+  required: ['shapeSketch', 'fixes', 'encodings', 'unenforced', 'open'],
 }
 
 const FAILURES = objects({ file: STRING, message: STRING })
@@ -149,9 +146,8 @@ const FIXUP_SCHEMA = {
     fixed: { ...STRINGS, description: 'One line per repair.' },
     remaining: { ...FAILURES, description: 'What the pass broke and you could not repair.' },
     preexisting: { ...FAILURES, description: 'What already failed before the pass.' },
-    files: CHANGED_FILES,
   },
-  required: ['fixed', 'remaining', 'preexisting', 'files'],
+  required: ['fixed', 'remaining', 'preexisting'],
 }
 
 const COMMIT_SCHEMA = {
@@ -228,17 +224,14 @@ ${JSON.stringify(constraints)}${split
     : ''}`
 }
 
-function fixupPrompt(output, touched) {
+function fixupPrompt(output) {
   return `${REPO}
 
 A comment pass has just stripped comments and reshaped code here, uncommitted, and the project's check now fails:
 
 ${CHECK_CMD}
 
-${output ? `Its output ends with:\n${output}\n\n` : ''}Repair what the pass broke with the smallest behaviour-preserving fixes until the check passes, in three rounds at most. A failure HEAD already has is not yours: leave it. When the diff does not settle whose it is, run the failing part in a temporary worktree of HEAD; never stash. ${NO_COMMENTS_LINE} ${NO_COMMIT}
-
-Files the pass touched:
-${touched.map((f) => `- ${f}`).join('\n')}`
+${output ? `Its output ends with:\n${output}\n\n` : ''}Repair what the pass broke with the smallest behaviour-preserving fixes until the check passes, in three rounds at most. A failure HEAD already has is not yours: leave it. When the diff does not settle whose it is, run the failing part in a temporary worktree of HEAD; never stash. ${NO_COMMENTS_LINE} ${NO_COMMIT}`
 }
 
 function commitPrompt(summary, ranChecks) {
@@ -348,6 +341,19 @@ async function readTree(label, phaseName = 'Commit') {
   const after = (word) => r.out.split('\n').filter((l) => l.startsWith(`${word} `)).map((l) => l.slice(word.length + 1))
   const head = r && after('head')[0]
   return /^[0-9a-f]{40,64}$/.test(head || '') ? { head, dirty: after('dirty').map((l) => l.slice(3)) } : null
+}
+
+// Records the working tree as a git tree, to tell later edits from the ones before it.
+async function snapshot(label, phaseName) {
+  const r = await sh('git add -A && git write-tree && git reset -q', label, phaseName)
+  return /^[0-9a-f]{40,64}$/m.exec(r?.out || '')?.[0] ?? null
+}
+
+// The files a commit changed after `tree` was recorded: all of them when that cannot be told.
+async function changedAfter(tree, commit, label) {
+  if (!commit.committed) return []
+  const files = tree && await shLines(`git -c core.quotePath=false diff --name-only --no-renames ${tree} HEAD`, label, 'Commit')
+  return files ? commit.files.filter((f) => files.includes(f)) : commit.files
 }
 
 // Commits what the tree holds. The result covers every commit since `since`, as an
@@ -498,8 +504,8 @@ const flags = accepted.flatMap((r) => r.audit.mustKills)
 const constraints = accepted.flatMap((r) => r.audit.constraints)
 log(`no-comments${TAG}: ${out.deletions} comment(s) deleted, ${out.restored.length} restored, ${flags.length} MUST KILL flag(s), ${constraints.length} constraint(s), ${out.revertedBatches.length} batch(es) rejected, ${out.deadBatches.length} dead`)
 
-let fixAgentDied = false
 let fixDispatched = false
+const strippedTree = MODE === 'full' && (out.deletions > 0 || flags.length || constraints.length) ? await snapshot(`snapshot${TAG}`, 'Fix') : null
 if (MODE === 'flags') {
   out.seeds = [
     ...flags.map((f) => ({ kind: 'must-kill', file: f.file, symbol: f.symbol, description: f.reason })),
@@ -521,8 +527,6 @@ if (MODE === 'flags') {
       out.mustKills.reported.push(...gFlags)
       out.unenforced.push(...gConstraints.map((c) => ({ constraint: c.constraint, file: c.file, sketch: 'the fix agent died before encoding it' })))
       out.open.push({ item: `fix group ${k + 1}`, reason: 'the fix agent died; anything it edited before dying is in the commit unverified by it' })
-      out.fixFiles.push(...gFlags.map((f) => f.file), ...gConstraints.map((c) => c.file))
-      fixAgentDied = true
       continue
     }
     out.mustKills.applied.push(...fix.fixes)
@@ -530,26 +534,22 @@ if (MODE === 'flags') {
     out.encodings.push(...fix.encodings)
     out.unenforced.push(...fix.unenforced)
     out.open.push(...fix.open)
-    out.fixFiles.push(...fix.files)
   }
-  out.fixFiles = [...new Set(out.fixFiles)]
 }
 
 const unrevertedFiles = [...out.deadBatches, ...out.revertedBatches].filter((d) => !d.reverted).flatMap((d) => d.files)
 out.verification = CHECK_CMD ? 'no-changes' : 'not-configured'
-if (CHECK_CMD && (out.deletions > 0 || out.fixFiles.length > 0 || unrevertedFiles.length > 0)) {
+if (CHECK_CMD && (out.deletions > 0 || fixDispatched || unrevertedFiles.length > 0)) {
   phase('Verify')
   out.verification = 'ran'
   const check = await runCheck(CHECK_CMD, `check${TAG}`, 'Verify')
   if (!check?.passed) {
     log(`no-comments${TAG}: the check ${check ? 'fails' : 'could not run'} after the pass; a fix-up looks at it`)
-    const touched = [...new Set([...accepted.flatMap((r) => r.sicko.touchedFiles), ...out.fixFiles, ...unrevertedFiles])]
-    const fixup = await run(fixupPrompt(check?.output, touched), { label: `fixup${TAG}`, phase: 'Verify', schema: FIXUP_SCHEMA, ...FIXUP_OPTS })
+    const fixup = await run(fixupPrompt(check?.output), { label: `fixup${TAG}`, phase: 'Verify', schema: FIXUP_SCHEMA, ...FIXUP_OPTS })
     if (!fixup) {
       out.verification = 'fixup-died'
       log(`no-comments${TAG}: the fix-up died; the pass is unverified`)
     } else {
-      out.fixFiles = [...new Set([...out.fixFiles, ...fixup.files])]
       out.checkFailures = fixup.remaining
       out.preexistingFailures = fixup.preexisting
       if (!fixup.remaining.length && !fixup.preexisting.length) {
@@ -570,7 +570,7 @@ const summary = [
 const { commit, head } = await commitTree(commitPrompt(summary, [...new Set([fixDispatched && CHECKS, CHECK_CMD].filter(Boolean))]), `commit${TAG}`)
 out.commit = commit
 out.head = head
-if (fixAgentDied) out.fixFiles = [...new Set([...out.fixFiles, ...commit.files])]
+if (MODE === 'full') out.fixFiles = await changedAfter(strippedTree, commit, `fix files${TAG}`)
 log(commit.committed ? `no-comments${TAG}: committed as ${commit.commitSha}` : `no-comments${TAG}: nothing committed (${commit.reason})`)
 
 return out

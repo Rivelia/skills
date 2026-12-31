@@ -38,4 +38,4 @@ One Workflow, [simplify.mjs](simplify.mjs), does all of it, lists the files itse
 
    If the run dies (a session limit, a killed task), never resume it with `resumeFromRunId`: relaunch it with the same arguments and the `base` of the launch args in its `journal.jsonl`, since `uncommitted` or `HEAD~3` would now point into its commits. Show the user anything it left uncommitted before step 3 commits it. If its opening comment pass committed but simplify did not, the flags and constraints that pass found are unapplied and their comments gone: list them to the user from its audit agents' results in the journal.
 
-6. **Report** by [REPORT.md](REPORT.md). Name `W` when step 3 made one. End with the final HEAD and the command that simplifies only what comes after it, `/simplify-workflow <sha>`.
+6. **Report** by [REPORT.md](REPORT.md). Name `W` when step 3 made one. End with the final HEAD and the command that goes on: `/simplify-workflow <sha>` after `converged`, else `/simplify-workflow <base>`, which covers the whole scope again.

@@ -23,7 +23,7 @@ function agents(r, { verdicts = {}, onFix = () => {}, fixup }) {
       const reject = (verdicts[file] || 0) >= seen[file]
       return { verdict: reject ? 'reject' : 'accept', failure: reject ? 'it edited code' : '', restored: [], deletedKeeps: 0, mustKills: file === 'a.js' && !reject ? [FLAG] : [], constraints: [] }
     }
-    if (label.startsWith('fix')  && !label.startsWith('fixup')) { onFix(); return { shapeSketch: '', fixes: [{ symbol: 'x', description: 'Renamed.', files: ['a.js'] }], encodings: [], unenforced: [], open: [], files: ['a.js'] } }
+    if (label.startsWith('fix')  && !label.startsWith('fixup')) { onFix(); return { shapeSketch: '', fixes: [{ symbol: 'x', description: 'Renamed.' }], encodings: [], unenforced: [], open: [] } }
     if (label.startsWith('fixup')) return fixup(prompt)
     if (label.startsWith('commit')) { r.commit('strip comments'); return { discarded: [], problem: '' } }
     throw new Error(`unexpected agent ${label}`)
@@ -49,10 +49,19 @@ for (const direct of [true, false]) {
 test('a failing check goes to a fix-up with its output', async (t) => {
   const { r, args } = setUp(t, 'echo "a.js: broken"; exit 1')
   const old = { file: 'old.js', message: 'was red' }
-  const { result, labelled } = await runWorkflow('noComments', args, agents(r, { fixup: () => ({ fixed: [], remaining: [], preexisting: [old], files: [] }) }))
+  const { result, labelled } = await runWorkflow('noComments', args, agents(r, { fixup: () => ({ fixed: [], remaining: [], preexisting: [old] }) }))
   assert.match(labelled(/^fixup/)[0].prompt, /a\.js: broken/)
   assert.deepEqual(result.preexistingFailures, [old])
   assert.deepEqual(result.checkFailures, [])
+})
+
+test('what the fix stage, the check and its fix-up edit is told apart from the stripped comments', async (t) => {
+  const edits = { fix: ['a.js', 'fixed.js'], fixup: ['repaired.js'], check: ['written.js'] }
+  const { r, args } = setUp(t, 'test -e repaired.js || { echo 1 > written.js; exit 1; }')
+  const edit = (files) => files.forEach((f) => r.write(f, 'let y = 2\n'))
+  const { result } = await runWorkflow('noComments', args, agents(r, { onFix: () => edit(edits.fix), fixup: () => { edit(edits.fixup); return { fixed: [], remaining: [], preexisting: [] } } }))
+  assert.deepEqual(result.fixFiles, Object.values(edits).flat().sort())
+  assert.deepEqual(result.commit.files, ['a.js', 'b.js', 'fixed.js', 'repaired.js', 'written.js'])
 })
 
 test('a batch rejected twice is reverted and reported', async (t) => {
@@ -86,7 +95,7 @@ test('a dead commit agent leaves a pass that says so', async (t) => {
 test('a check that exits with any code is read as passed only on zero', async (t) => {
   for (const [code, passed] of [[0, true], [99, false]]) {
     const { r, args } = setUp(t, `sleep 1; exit ${code}`)
-    const { labelled } = await runWorkflow('noComments', args, agents(r, { fixup: () => ({ fixed: [], remaining: [], preexisting: [{ file: 'a.js', message: '' }], files: [] }) }))
+    const { labelled } = await runWorkflow('noComments', args, agents(r, { fixup: () => ({ fixed: [], remaining: [], preexisting: [{ file: 'a.js', message: '' }] }) }))
     assert.equal(labelled(/^fixup/).length, passed ? 0 : 1)
   }
 })

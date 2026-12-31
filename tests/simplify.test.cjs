@@ -74,7 +74,7 @@ test('a batch whose applier edits without reporting it is read again', async (t)
 test('a failing check reaches the fix-up with its output, and what failed before is reported', async (t) => {
   const { r, args } = setUp(t, { checkCmd: 'echo "y.ts broke"; exit 1' })
   const play = agents(r, { a: [[['a/x.ts']]] })
-  const { result, labelled } = await runWorkflow('simplify', args, (label, prompt) => (label === 'fix:simplify' ? { fixed: [], remaining: [], preexisting: [{ file: 'y.ts', message: 'red' }], files: [] } : play(label, prompt)))
+  const { result, labelled } = await runWorkflow('simplify', args, (label, prompt) => (label === 'fix:simplify' ? { fixed: [], remaining: [], preexisting: [{ file: 'y.ts', message: 'red' }] } : play(label, prompt)))
   assert.match(labelled(/^fix:/)[0].prompt, /y\.ts broke/)
   assert.ok(result.reportLines.some((l) => /already failed before the run/.test(l.text)))
 })
@@ -117,9 +117,34 @@ test('what the fix-up edits is listed as unaccounted for, even in a file an appl
   const { result } = await runWorkflow('simplify', args, (label, prompt) => {
     if (label !== 'fix:simplify') return play(label, prompt)
     r.write('a/x.ts', 'let repaired = 1\n')
-    return { fixed: ['It.'], remaining: [], preexisting: [], files: ['a/x.ts'] }
+    return { fixed: ['It.'], remaining: [], preexisting: [] }
   })
   assert.deepEqual([result.verification, result.unresolvedCheckFailures, result.unaccountedFiles], ['ran', [], ['a/x.ts']])
+})
+
+test('a tracked file the check rewrites is listed as unaccounted for, even when it passes', async (t) => {
+  const { r, args } = setUp(t, { checkCmd: 'echo "let written = 1" > a/x.ts' })
+  const { result } = await runWorkflow('simplify', args, agents(r, { a: [[['a/x.ts']]], b: [[['b/y.ts']]] }))
+  assert.deepEqual([result.commit.files, result.unaccountedFiles], [['a/x.ts', 'b/y.ts'], ['a/x.ts']])
+})
+
+test('an enforcement a later round removed is reported as failed, and undone edits are not counted', async (t) => {
+  const { r, args } = setUp(t, { seeds: [{ kind: 'constraint', file: 'a/x.ts', symbol: 'x', description: 'x stays odd' }] })
+  const before = r.read('a/x.ts')
+  const play = agents(r, { a: [[['a/x.ts']]] })
+  const { result } = await runWorkflow('simplify', args, (label, prompt) => {
+    const answer = play(label, prompt)
+    if (label.startsWith('apply:seeds')) return { ...answer, applied: [{ ...answer.applied[0], kind: 'type', where: 'Odd' }] }
+    if (label.startsWith('apply:a')) r.write('a/x.ts', before)
+    return answer
+  })
+  assert.deepEqual([result.commit.committed, result.changesApplied, result.seeds.applied, result.seeds.failed.length], [false, 0, [], 1])
+})
+
+test('a constraint its applier names no enforcement for is reported as failed', async (t) => {
+  const { r, args } = setUp(t, { seeds: [{ kind: 'constraint', file: 'a/x.ts', symbol: 'x', description: 'x stays odd' }] })
+  const { result } = await runWorkflow('simplify', args, agents(r, {}))
+  assert.deepEqual([result.commit.files, result.seeds.applied, result.seeds.failed.length], [['a/x.ts'], [], 1])
 })
 
 for (const [name, relayed] of [

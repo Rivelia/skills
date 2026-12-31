@@ -234,6 +234,19 @@ async function readTree(label, phaseName = 'Commit') {
   return /^[0-9a-f]{40,64}$/.test(head || '') ? { head, dirty: after('dirty').map((l) => l.slice(3)) } : null
 }
 
+// Records the working tree as a git tree, to tell later edits from the ones before it.
+async function snapshot(label, phaseName) {
+  const r = await sh('git add -A && git write-tree && git reset -q', label, phaseName)
+  return /^[0-9a-f]{40,64}$/m.exec(r?.out || '')?.[0] ?? null
+}
+
+// The files a commit changed after `tree` was recorded: all of them when that cannot be told.
+async function changedAfter(tree, commit, label) {
+  if (!commit.committed) return []
+  const files = tree && await shLines(`git -c core.quotePath=false diff --name-only --no-renames ${tree} HEAD`, label, 'Commit')
+  return files ? commit.files.filter((f) => files.includes(f)) : commit.files
+}
+
 // Commits what the tree holds. The result covers every commit since `since`, as an
 // agent may have committed its own work.
 async function commitTree(prompt, label, since) {
@@ -375,16 +388,15 @@ const FIX_SCHEMA = {
     fixed: { type: 'array', items: { type: 'string' }, description: 'One line per repair.' },
     remaining: { ...FAILURE_LIST_SCHEMA, description: 'What the run broke and you could not repair.' },
     preexisting: { ...FAILURE_LIST_SCHEMA, description: 'What already failed before the run.' },
-    files: { type: 'array', items: { type: 'string' }, description: 'Every file you changed or created.' },
   },
-  required: ['fixed', 'remaining', 'preexisting', 'files'],
+  required: ['fixed', 'remaining', 'preexisting'],
 }
 
 const NO_COMMENTS_LINE = 'Write no comments: reshape code that needs one.'
 const NO_COMMIT = 'Commit nothing: the workflow does.'
 const SHARED_TREE_LINE = 'Other agents work in this tree at the same time: run no project-wide command (typecheck, build, lint, test suite).'
-const DELETED_COMMENT_HINT = 'The deleted comment is in the last commits touching the file (`git log -p -n 3 -- <file>`).'
-const FAITHFUL_LINE = 'Implement each as described. Skip one that proves unsafe or impossible once you see the code, and report it in `failed` rather than improvise.'
+const DELETED_COMMENT_HINT = 'A deleted comment is in the last commits touching the file (`git log -p -n 3 -- <file>`).'
+const FAITHFUL_LINE = 'Implement each as described. When one proves unsafe or impossible once you see the code, report it in `failed` rather than improvise, and undo what you began by hand: git would take earlier uncommitted edits with it.'
 
 const SEED_APPLY_SCHEMA = {
   type: 'object',
@@ -580,7 +592,7 @@ function seedJudgePrompt(list) {
   return `${REPO}
 
 You gate the refactors a comment pass or a debt review asked for, over ${SCOPE_TEXT}. Approve a seed that can be done as stated:
-- must-kill: a comment excusing surprising code was deleted, and a rename, extraction, type or rearchitecture in scope makes the behaviour obvious without it.
+- must-kill: a comment excused surprising code, and a rename, extraction, type or rearchitecture in scope makes the behaviour obvious without it.
 - constraint: a comment claiming a constraint was deleted, and a type, a lint rule, a test or a runtime check in scope can enforce it as stated.
 - debt: the change it describes removes the debt and keeps behaviour; it may reach the files it names outside the scope.
 Reject a seed that rests on a claim the code contradicts. ${DELETED_COMMENT_HINT}
@@ -595,7 +607,7 @@ function seedApplyPrompt(approved) {
   return `${REPO}
 
 Apply the seeds below in order; an independent judge approved them. ${FAITHFUL_LINE}
-- must-kill: reshape the named symbol (rename, extract, type or rearchitect) until the behaviour its deleted comment explained is obvious. Make the smallest root-cause fix in scope, remove every named workaround, bolt on no symptom guard.
+- must-kill: reshape the named symbol (rename, extract, type or rearchitect) until the behaviour its comment explained is obvious without it. Make the smallest root-cause fix in scope, remove every named workaround, bolt on no symptom guard.
 - constraint: encode the cheapest enforcement: a type; else a lint rule; else a test; a runtime check only when none of those can express it.
 - debt: make the change it describes in the files it names, keeping behaviour.
 
@@ -652,6 +664,15 @@ const seedRejected = []
 const seedFailed = []
 let seedsApproved = 0
 let seedFiles = []
+
+// Fails the seeds reported done that left no file they name among the changed ones.
+function dropUndone(changedFiles) {
+  for (const c of seedChanges.splice(0)) {
+    if (c.files.some((f) => changedFiles.includes(f))) seedChanges.push(c)
+    else seedFailed.push({ ...c, description: c.seed, reason: 'reported done, but no file it names stayed changed' })
+  }
+}
+
 if (seeds.length) {
   phase('Seeds')
   const groups = new Map()
@@ -693,6 +714,10 @@ if (seeds.length) {
         for (const a of r.applied) {
           const seed = approved.find(x => x.index === a.index)
           if (!seed) continue
+          if (seed.kind === 'constraint' && (a.kind === 'reshape' || !a.where.trim())) {
+            seedFailed.push({ ...seed, reason: `the applier named nothing that enforces it: ${a.description}` })
+            continue
+          }
           seedChanges.push({ kind: seed.kind, file: seed.file, symbol: seed.symbol, seed: seed.description, description: a.description, files: a.files, enforcedBy: seed.kind === 'constraint' ? { kind: a.kind, where: a.where } : null })
         }
         for (const f of r.failed) {
@@ -715,11 +740,7 @@ if (seeds.length) {
   )
   if (seedDispatched) {
     seedFiles = await shLines(`${GIT} diff --name-only --no-renames ${startHead}\n${GIT} ls-files -o --exclude-standard`, 'list seed changes', 'Seeds')
-    const made = (c) => !seedFiles || c.files.some((f) => seedFiles.includes(f))
-    for (const c of seedChanges.splice(0)) {
-      if (made(c)) seedChanges.push(c)
-      else seedFailed.push({ ...c, description: c.seed, reason: 'its applier reported it done, but no file it names changed' })
-    }
+    if (seedFiles) dropUndone(seedFiles)
     const hash = await runHash('hash:tree@seeds')
     if (hash) {
       globalSeen.add(hash)
@@ -930,8 +951,10 @@ const treeMoved = globalSeen.size > 1 || openingFiles.length > 0 || (treeEdited 
 
 let simplifyVerification = input.checkCmd ? 'no-changes' : 'not-configured'
 let preexistingFailures = []
+let checkedTree = null
 if (input.checkCmd && treeMoved) {
   phase('Verify')
+  checkedTree = await snapshot('snapshot before the check', 'Verify')
   simplifyVerification = 'ran'
   const check = await runCheck(input.checkCmd, 'check', 'Verify')
   if (!check?.passed) {
@@ -941,7 +964,6 @@ if (input.checkCmd && treeMoved) {
       simplifyVerification = 'fixup-died'
       log('fix-up agent died; project state unverified')
     } else {
-      for (const f of fix.files) unreportedEdits.add(f)
       outstandingFailures = fix.remaining
       preexistingFailures = fix.preexisting
       if (!fix.remaining.length && !fix.preexisting.length) {
@@ -962,8 +984,13 @@ const commitSummary = [
 const { commit, head: committedHead } = await commitTree(commitPrompt(commitSummary), 'commit simplify', startHead)
 let head = committedHead
 log(commit.committed ? `simplify committed as ${commit.commitSha} (${commit.files.length} file(s))` : `simplify committed nothing: ${commit.reason}`)
+const checkEdits = simplifyVerification === 'not-configured' ? [] : await changedAfter(checkedTree, commit, 'list check edits')
+if (commit.clean) {
+  dropUndone(commit.files)
+  if (!commit.files.length) allChanges.length = 0
+}
 const accountedFiles = new Set([...[...allChanges, ...seedChanges].flatMap(c => c.files ?? []), ...filesCreatedDuringRun])
-const unaccountedFiles = commit.files.filter(f => unreportedEdits.has(f) || !accountedFiles.has(f))
+const unaccountedFiles = commit.files.filter(f => unreportedEdits.has(f) || checkEdits.includes(f) || !accountedFiles.has(f))
 
 const sourceTouched = commit.files.filter(f => !EXCLUDE_RE.test(f))
 const commentFiles = sourceTouched.filter(f => PRUNE_EXTS.some((e) => f.endsWith(e)))
@@ -1023,7 +1050,7 @@ if (!input.skipComments && closingSkipped && commentFiles.length) say(`The closi
 if (closingError) say(`The closing comment pass failed (${closingError}), so the comments the appliers wrote may still be in the tree.`)
 if (closingComments?.commit && !closingComments.commit.clean) say(`The closing comment pass's commit is incomplete or could not be read: ${closingComments.commit.reason}.`, true)
 if (seedFailed.length) say(`${seedFailed.length} seed(s) were not applied, or only in part, because their judge or applier died or the applier skipped them; they are listed under \`seeds.failed\`.`)
-if (unaccountedFiles.length) say(`The commit changes these files beyond what any applier reported (one died, one reported too little, or the check's fix-up edited them), so read their diff: ${paths(unaccountedFiles)}.`, true)
+if (unaccountedFiles.length) say(`The commit changes these files beyond what any applier reported (one died, one reported too little, or the check or its fix-up edited them), so read their diff: ${paths(unaccountedFiles)}.`, true)
 if (!commit.clean) say(`The run's commit is incomplete or could not be read, so some of its changes may sit uncommitted in the working tree: ${commit.reason}.`, true)
 if (unanalyzedFiles.length) {
   say(`These files were never analysed because their batch's agents kept dying or were skipped${stopReason.startsWith('all-batches-abandoned') ? '' : ', so the rest of the scope could still converge'}: ${paths(unanalyzedFiles)}.`)

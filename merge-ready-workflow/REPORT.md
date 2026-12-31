@@ -28,4 +28,4 @@ Then the notes that apply:
 - The model argument, when given, and what it ran.
 - `W`, so the user can reword or squash it.
 
-End with the final HEAD and the command that goes on from it, `/merge-ready-workflow <sha>`, or the scope that started this run after `redesign-suggested`.
+End with the final HEAD and the command that goes on: `/merge-ready-workflow <sha>` after `converged`, else `/merge-ready-workflow <base>`, which reviews the whole scope again.

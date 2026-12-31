@@ -36,7 +36,7 @@ Apply a `not_fixed` or `reverted` finding that comes with a concrete plan yourse
 
 ## 4. Push
 
-Push only a HEAD a merge-ready run ended on. Any later commit first goes through a new run whose scope is that HEAD, so it covers only what is unseen: a finding's plan, a change from the user's answer, your own fix to the run's output, a pipeline fix. Read its result as in step 3; checks and browser verification do not replace it. After a rebase with conflicts that HEAD is gone, so the resolution gets a narrower review instead: follow [adversarial-review-workflow](../adversarial-review-workflow/SKILL.md) with scope `branch`, the `base` of step 3 and one dimension, over only the files that had conflicts. Hold on any `possiblyDirty`, `finderFailures`, `agent_failed` finding or finding that needs a design choice. Only two things need no run: a rebase without conflicts, and a lint, formatting or syntax fix that leaves behaviour unchanged.
+Push only a HEAD a merge-ready run ended on. Any later commit first goes through a new run whose scope is that HEAD, so it covers only what is unseen: a finding's plan, a change from the user's answer, your own fix to the run's output, a pipeline fix. Read its result as in step 3; checks and browser verification do not replace it. After a rebase with conflicts that HEAD is gone, so the resolution gets a narrower review instead: follow [adversarial-review-workflow](../adversarial-review-workflow/SKILL.md) with scope `branch`, the `base` of step 3 and one dimension, over only the files that had conflicts. Treat its findings as in step 3, and hold on any `possiblyDirty`, `finderFailures` or `agent_failed`. Only two things need no run: a rebase without conflicts, and a lint, formatting or syntax fix that leaves behaviour unchanged.
 
 Push with the hooks, never `--no-verify`. A pre-push hook running the whole suite can time out while other workflows load the machine: rerun each failing file alone. When it passes and the diff does not touch it, push again, waiting for the load to drop if need be. When it fails alone too, fix it in the MR's worktree.
 
@@ -65,11 +65,12 @@ Take the `Changelog:` value from the project's commit doc (AGENTS.md names it), 
 One background watch per MR:
 
 ```bash
-for i in $(seq 1 120); do s=$(glab mr view <iid> -F json | jq -r '"\(.state) \(.head_pipeline.status) \(.detailed_merge_status)"'); case "$s" in merged*|closed*|*failed*|*canceled*|*need_rebase*|*conflict*) echo "$s"; exit 0;; esac; sleep 30; done; echo "timeout: $s"
+for i in $(seq 1 120); do s=$(glab mr view <iid> -F json | jq -r 'if .state == "opened" and .sha != "<pushed sha>" then "moved" else "\(.state) \(.head_pipeline.status) \(.detailed_merge_status)" end'); case "$s" in moved|merged*|closed*|*failed*|*canceled*|*need_rebase*|*conflict*) echo "$s"; exit 0;; esac; sleep 30; done; echo "timeout: $s"
 ```
 
 - **Failed or canceled pipeline**: read the failed jobs' logs (`glab ci view`, or `glab api projects/:id/jobs/<id>/trace`) and rerun the test locally to tell a flaky one from a real failure. Flaky: `glab ci retry <job-id>`, or, when the job cannot be retried, a new pipeline with `glab api --method POST projects/:id/merge_requests/<iid>/pipelines`. Then set the auto-merge again (step 5), which the failure cancelled. Real: fix it in the MR's worktree and go back to step 4.
 - **`need_rebase` or `conflict`**: rebase as in step 2, then step 4.
+- **`moved`**: another session pushed to the branch; start again at step 2.
 - **`timeout`**: restart the watch while a pipeline runs or the merge is queued. Otherwise hold the MR on what blocks it: an approval, an open thread, a manual job.
 - **`closed`**: someone closed it; say so and drop it.
 

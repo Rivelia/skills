@@ -210,12 +210,6 @@ const REDESIGN_SCHEMA = {
   required: ['done', 'reason'],
 }
 
-const COMMIT_SCHEMA = {
-  type: 'object',
-  properties: { problem: { type: 'string', description: 'Why something is left uncommitted. Empty when nothing is.' } },
-  required: ['problem'],
-}
-
 function consPrompt(proposal) {
   return `${blocks(CONTEXT, READ_ONLY)}
 
@@ -594,7 +588,7 @@ async function commentPass(mode, files, base, tag) {
   commentArgs.model = MODEL
   const { result, error } = await runChild(input.noCommentsScript, commentArgs, `${tag} comment pass`)
   if (result) {
-    for (const f of [...(result.commit?.files || []), ...(result.fixFiles || [])]) {
+    for (const f of result.commit?.files || []) {
       commentTouched.add(f)
       cleanStreak.delete(f)
     }
@@ -779,7 +773,7 @@ async function autoRedesign(round, proposal) {
     return { applied: false, why, dirty: restored ? [] : paths.length ? paths : ['(redesign restore failed: run git status)'] }
   }
   await sh('git checkout -q -- . && git clean -fdq', `drop check outputs @${round}`, 'Design')
-  await run(redesignCommitPrompt(proposal), { label: `commit redesign @${round}`, phase: 'Design', schema: COMMIT_SCHEMA, ...COMMIT_OPTS })
+  await run(redesignCommitPrompt(proposal), { label: `commit redesign @${round}`, phase: 'Design', ...COMMIT_OPTS })
   const sha = (await sh('git rev-parse HEAD', `HEAD after redesign @${round}`, 'Design'))?.out.trim()
   if (!sha || sha === start || !(await isClean(`tree after redesign @${round}`))) return { applied: false, why: 'its commit agent did not commit it cleanly', dirty: paths }
   return { applied: true, commitSha: sha, files: paths, netLines: netLines(changes) }
