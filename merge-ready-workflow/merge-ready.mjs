@@ -565,7 +565,8 @@ const excludedKindsTable = {}
 log(`scope ${SCOPE}${BASE ? ` against ${BASE.slice(0, 8)}` : ''}, a comment pass, then up to ${MAX_ROUNDS} review round(s), scout and implementers on ${MODEL}, simplify afterwards`)
 
 phase('Prepare')
-const launchFiles = await shLines(SCOPE === 'codebase' ? `${GIT} ls-files` : `${GIT} diff --name-only ${BASE}`, 'list files', 'Prepare')
+// A file only moved, with no edit, is left out: its new path would read as all new.
+const launchFiles = await shLines(SCOPE === 'codebase' ? `${GIT} ls-files` : `git cat-file -e '${BASE}^{commit}' && ${GIT} diff -M --name-status ${BASE} | awk -F'\\t' '$1 != "R100" { print $NF }'`, 'list files', 'Prepare')
 const [launchHead, ...dirty] = (await sh(`git rev-parse HEAD\n${GIT} status --porcelain --untracked-files=all | head -n 20`, 'read tree', 'Prepare'))?.out.split('\n').filter(Boolean) || []
 const launch = launchFiles && !dirty.length && /^[0-9a-f]{40,64}$/.test(launchHead || '') ? { files: launchFiles, head: launchHead } : null
 if (!launch) {

@@ -222,6 +222,18 @@ for (const [name, relayed] of [
   })
 }
 
+test('a file only moved is left out, one moved and edited is not', async (t) => {
+  const { r, args } = setUp(t)
+  const text = (name) => Array.from({ length: 20 }, (_, i) => `let ${name}${i} = ${i}\n`).join('')
+  for (const name of ['moved', 'edited']) r.write(`old/${name}.ts`, text(name))
+  args.base = r.commit('before')
+  r.git('mv', 'old', 'new')
+  r.write('new/edited.ts', `${text('edited')}let more = 1\n`)
+  r.commit('move')
+  const { labelled } = await runWorkflow('simplify', args, agents(r, {}))
+  assert.deepEqual(labelled(/^find:/).map((c) => c.prompt.match(/^- \S+$/gm)), [['- new/edited.ts']])
+})
+
 test('uncommitted changes stop the launch untouched', async (t) => {
   const { r, args } = setUp(t)
   const head = r.git('rev-parse', 'HEAD')

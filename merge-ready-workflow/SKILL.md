@@ -18,6 +18,8 @@ One Workflow, [merge-ready.mjs](merge-ready.mjs), does all of it and commits eve
    - `since`: the sha the commit-ish resolves to, which must be an ancestor of HEAD.
    - `codebase`: none.
 
+   Files only moved, with no edit, are left out of the diff scopes.
+
 2. **Commit the user's work**, once `base` is resolved: every stage commits or discards what is uncommitted. If `git status --porcelain -uall` prints anything, first look at the untracked files. When one looks like a secret or a scratch file (`.env*`, a key, credentials, a `tmp` or `scratch` name), list them, ask the user and stop; what they want kept out goes in `.gitignore`, `.git/info/exclude` or out of the tree. Then `git add -A` and `git commit -m "wip: work in progress before merge-ready"`, with no trailers. That commit is `W`. Launch only once that status prints nothing.
 
    `loopStart` is now `git rev-parse HEAD`: later commits are the run's, earlier ones the author's. Omit it for `codebase`.

@@ -64,7 +64,8 @@ const EXCLUDE_RE = new RegExp(EXCLUDE, EXCLUDE_FLAGS)
 const PRUNE_EXTS = input.pruneExts.map((e) => (e.startsWith('.') ? e : `.${e}`))
 const GIT = 'git -c core.quotePath=false'
 const REPO = `Repository: ${ROOT}. Report paths relative to it; some may hold brackets, so pass \`--literal-pathspecs\` to git.`
-const LIST_TRACKED_CMD = SCOPE === 'codebase' ? `${GIT} ls-files` : `${GIT} diff --name-only ${BASE}`
+// A file only moved, with no edit, is left out: its new path would read as all new.
+const LIST_TRACKED_CMD = SCOPE === 'codebase' ? `${GIT} ls-files` : `${GIT} diff -M --name-status ${BASE} | awk -F'\\t' '$1 != "R100" { print $NF }'`
 const LIST_FILES_CMD = `${BASE ? `git cat-file -e '${BASE}^{commit}' && ` : ''}{ ${LIST_TRACKED_CMD} | grep -v${EXCLUDE_FLAGS}E '${EXCLUDE}' | while IFS= read -r f; do [ -f "$f" ] && echo "$f"; done || :; }`
 const HASH_CMD = SCOPE === 'codebase'
   ? '{ git ls-files -z; git ls-files -o --exclude-standard -z; } | sort -zu | xargs -0 -r sha256sum -- | sha256sum'

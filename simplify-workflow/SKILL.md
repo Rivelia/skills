@@ -18,6 +18,8 @@ One Workflow, [simplify.mjs](simplify.mjs), does all of it, lists the files itse
    - `since`: the sha the commit-ish resolves to, which must be an ancestor of HEAD.
    - `codebase`: none.
 
+   Files only moved, with no edit, are left out of the diff scopes.
+
 2. **Describe the project**. `pruneExts` is required; omit the others when you cannot find or trust them.
    - `checkCmd`: one non-interactive command for the whole project, preferably typecheck `&&` tests, never a watch mode. Confirm it exists; do not run it, the workflow does when it needs to.
    - `pruneExts`: the repo's source extensions that carry comments, e.g. `[".ts", ".svelte"]`, whatever the diff holds.

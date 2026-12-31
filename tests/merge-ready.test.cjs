@@ -333,6 +333,26 @@ for (const [name, cut] of [['a part', (lines) => lines.filter((_, i) => i !== 2)
   })
 }
 
+test('a file only moved keeps its comments and gets no finder, one moved and edited is reviewed', async (t) => {
+  const { r, args } = setUp(t)
+  const text = (name) => Array.from({ length: 20 }, (_, i) => `let ${name}${i} = ${i} // why\n`).join('')
+  for (const name of ['moved', 'edited']) r.write(`old/${name}.ts`, text(name))
+  args.base = r.commit('before')
+  r.git('mv', 'old', 'new')
+  r.write('new/edited.ts', `${text('edited')}let more = 1\n`)
+  args.loopStart = r.commit('move')
+  const { result, calls } = await runWorkflow('mergeReady', args, agents(r, [[]]))
+  assert.equal(result.stopReason, 'converged')
+  const listed = calls.flatMap((c) => c.prompt.match(/^- \S+\.ts$/gm) || [])
+  assert.deepEqual([...new Set(listed)], ['- new/edited.ts'])
+})
+
+test('a base git does not know fails the launch instead of emptying the scope', async (t) => {
+  const { args } = setUp(t, { base: 'a'.repeat(40) })
+  const { result } = await runWorkflow('mergeReady', args, () => { throw new Error('no agent expected') })
+  assert.equal(result.stopReason, 'prepare-failed')
+})
+
 test('uncommitted changes stop the launch untouched', async (t) => {
   const { r, args } = setUp(t)
   r.write('mine.js', 'work in progress\n')
