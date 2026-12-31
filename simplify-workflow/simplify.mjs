@@ -690,10 +690,7 @@ if (seeds.length) {
     ([name, list]) => run(seedJudgePrompt(list), { label: `judge:seeds ${name}`, phase: 'Seeds', schema: judgeSchema(list.length), ...judgeOpts })
       .then(j => ({ name, list, verdicts: j })),
     (prev) => {
-      if (!prev.verdicts) {
-        for (const seed of prev.list) seedFailed.push({ ...seed, reason: 'the judge died' })
-        return null
-      }
+      if (!prev.verdicts) return null
       const approved = []
       prev.list.forEach((seed, i) => {
         const v = prev.verdicts.verdicts.find(x => x.index === i)
@@ -705,12 +702,7 @@ if (seeds.length) {
       treeEdited = true
       seedDispatched = true
       return applySerially(() => run(seedApplyPrompt(approved), { label: `apply:seeds ${prev.name}`, phase: 'Seeds', schema: SEED_APPLY_SCHEMA, ...seedApplyOpts })).then((r) => {
-        if (!r) {
-          for (const seed of approved) {
-            seedFailed.push({ ...seed, reason: 'the applier died' })
-          }
-          return
-        }
+        if (!r) return
         for (const a of r.applied) {
           const seed = approved.find(x => x.index === a.index)
           if (!seed) continue
@@ -718,15 +710,11 @@ if (seeds.length) {
             seedFailed.push({ ...seed, reason: `the applier named nothing that enforces it: ${a.description}` })
             continue
           }
-          seedChanges.push({ kind: seed.kind, file: seed.file, symbol: seed.symbol, seed: seed.description, description: a.description, files: a.files, enforcedBy: seed.kind === 'constraint' ? { kind: a.kind, where: a.where } : null })
+          seedChanges.push({ index: seed.index, kind: seed.kind, file: seed.file, symbol: seed.symbol, seed: seed.description, description: a.description, files: a.files, enforcedBy: seed.kind === 'constraint' ? { kind: a.kind, where: a.where } : null })
         }
         for (const f of r.failed) {
           const seed = approved.find(x => x.index === f.index)
           if (seed) seedFailed.push({ ...seed, reason: f.reason })
-        }
-        const reported = new Set([...r.applied, ...r.failed].map(x => x.index))
-        for (const seed of approved) {
-          if (!reported.has(seed.index)) seedFailed.push({ ...seed, reason: 'the applier did not report it' })
         }
         const created = (r.createdFiles ?? []).filter(f => !known.has(f))
         for (const f of created.filter(f => !EXCLUDE_RE.test(f))) {
@@ -738,6 +726,10 @@ if (seeds.length) {
       })
     },
   )
+  const answered = new Set([...seedChanges, ...seedRejected, ...seedFailed].map(s => s.index))
+  for (const [index, seed] of seeds.entries()) {
+    if (!answered.has(index)) seedFailed.push({ ...seed, reason: 'its judge or applier died, or never reported it' })
+  }
   if (seedDispatched) {
     seedFiles = await shLines(`${GIT} diff --name-only --no-renames ${startHead}\n${GIT} ls-files -o --exclude-standard`, 'list seed changes', 'Seeds')
     if (seedFiles) dropUndone(seedFiles)
@@ -855,7 +847,7 @@ while (true) {
         ...applyOpts,
       })).then(r => {
         if (!r) for (const f of approvedFiles) unreportedEdits.add(f)
-        return { status: 'applied', proposed: prev.findings.length, approved: approved.length, rejected, report: r }
+        return { status: 'applied', proposed: prev.findings.length, approved: approved.length, rejected, report: r, files: approvedFiles }
       })
     },
   )
@@ -934,6 +926,10 @@ while (true) {
     break
   }
   if (treeHash === lastTreeHash) allChanges.length = changesBefore
+  else {
+    const reported = new Set(allChanges.slice(changesBefore).flatMap(c => c.files ?? []))
+    for (const f of results.flatMap(r => r?.files ?? [])) if (!reported.has(f)) unreportedEdits.add(f)
+  }
   lastTreeHash = treeHash
   if (globalSeen.has(treeHash)) {
     log(`round ${iterations}: no new tree state`)
@@ -951,10 +947,9 @@ const treeMoved = globalSeen.size > 1 || openingFiles.length > 0 || (treeEdited 
 
 let simplifyVerification = input.checkCmd ? 'no-changes' : 'not-configured'
 let preexistingFailures = []
-let checkedTree = null
+const settledTree = treeMoved ? await snapshot('snapshot the rounds', 'Verify') : null
 if (input.checkCmd && treeMoved) {
   phase('Verify')
-  checkedTree = await snapshot('snapshot before the check', 'Verify')
   simplifyVerification = 'ran'
   const check = await runCheck(input.checkCmd, 'check', 'Verify')
   if (!check?.passed) {
@@ -984,13 +979,13 @@ const commitSummary = [
 const { commit, head: committedHead } = await commitTree(commitPrompt(commitSummary), 'commit simplify', startHead)
 let head = committedHead
 log(commit.committed ? `simplify committed as ${commit.commitSha} (${commit.files.length} file(s))` : `simplify committed nothing: ${commit.reason}`)
-const checkEdits = simplifyVerification === 'not-configured' ? [] : await changedAfter(checkedTree, commit, 'list check edits')
+const lateEdits = await changedAfter(settledTree, commit, 'list late edits')
 if (commit.clean) {
   dropUndone(commit.files)
   if (!commit.files.length) allChanges.length = 0
 }
 const accountedFiles = new Set([...[...allChanges, ...seedChanges].flatMap(c => c.files ?? []), ...filesCreatedDuringRun])
-const unaccountedFiles = commit.files.filter(f => unreportedEdits.has(f) || checkEdits.includes(f) || !accountedFiles.has(f))
+const unaccountedFiles = commit.files.filter(f => unreportedEdits.has(f) || lateEdits.includes(f) || !accountedFiles.has(f))
 
 const sourceTouched = commit.files.filter(f => !EXCLUDE_RE.test(f))
 const commentFiles = sourceTouched.filter(f => PRUNE_EXTS.some((e) => f.endsWith(e)))
@@ -1049,8 +1044,8 @@ unsettled('simplify', stopReason, edited)
 if (!input.skipComments && closingSkipped && commentFiles.length) say(`The closing comment pass did not run: ${closingSkipped}, so the comments the appliers wrote are still in the tree.`)
 if (closingError) say(`The closing comment pass failed (${closingError}), so the comments the appliers wrote may still be in the tree.`)
 if (closingComments?.commit && !closingComments.commit.clean) say(`The closing comment pass's commit is incomplete or could not be read: ${closingComments.commit.reason}.`, true)
-if (seedFailed.length) say(`${seedFailed.length} seed(s) were not applied, or only in part, because their judge or applier died or the applier skipped them; they are listed under \`seeds.failed\`.`)
-if (unaccountedFiles.length) say(`The commit changes these files beyond what any applier reported (one died, one reported too little, or the check or its fix-up edited them), so read their diff: ${paths(unaccountedFiles)}.`, true)
+if (seedFailed.length) say(`${seedFailed.length} seed(s) were not applied, or only in part: \`seeds.failed\` gives each reason.`)
+if (unaccountedFiles.length) say(`The commit changes these files beyond what any applier reported (one died or reported too little, or the check, its fix-up or a commit hook edited them), so read their diff: ${paths(unaccountedFiles)}.`, true)
 if (!commit.clean) say(`The run's commit is incomplete or could not be read, so some of its changes may sit uncommitted in the working tree: ${commit.reason}.`, true)
 if (unanalyzedFiles.length) {
   say(`These files were never analysed because their batch's agents kept dying or were skipped${stopReason.startsWith('all-batches-abandoned') ? '' : ', so the rest of the scope could still converge'}: ${paths(unanalyzedFiles)}.`)

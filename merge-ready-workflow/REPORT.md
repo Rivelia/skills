@@ -1,7 +1,7 @@
 # Reporting a merge-ready.mjs result
 
 What the fields mean:
-- A round leads to another when its `decision.reasons` is non-empty. A file found clean two rounds in a row is set aside (`setAside` counts them) until a fix touches it. After a quiet round with files set aside, a `confirmation` round has one finder read everything the loop changed; only a high or critical finding reopens the loop, so no later round reviews a medium fix it lands.
+- A round leads to another when its `decision.reasons` is non-empty. A file found clean two rounds in a row is set aside (`setAside` counts them) until a fix touches it. After a quiet round with files set aside, a `confirmation` round has one finder read everything the loop changed; only a high or critical finding, or its finder dying, reopens the loop, so no later round reviews a medium fix it lands.
 - `stopReason`: `converged`, the only one that goes on to simplify; `redesign-suggested`, a redesign that could not land by itself; `scope-empty`; or a failure (`max-rounds`, `possibly-dirty`, `comments-failed`, `prepare-failed`, `review-failed`, `agent-failed`, `agent-limit`) that `stopDetail` explains.
 - `designReviews`: the verdict on each file that took a production fix three rounds in a row. A redesign lands by itself, and later rounds review it, only when reviewer and skeptic find no cost, nothing needs measuring again, it stays in the files it names, shrinks them, edits no existing test and passes `checkCmd`. Its `auto` says whether it `applied`, or `why` not.
 
@@ -28,4 +28,4 @@ Then the notes that apply:
 - The model argument, when given, and what it ran.
 - `W`, so the user can reword or squash it.
 
-End with the final HEAD and the command that goes on: `/merge-ready-workflow <sha>` after `converged`, else `/merge-ready-workflow <base>`, which reviews the whole scope again.
+End with the final HEAD and the command that goes on: `/merge-ready-workflow <sha>` when it `converged` with no `failedStages`, else `/merge-ready-workflow <base>` (or `codebase`), which reviews the whole scope again.

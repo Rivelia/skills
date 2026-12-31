@@ -1,5 +1,7 @@
 const { test } = require('node:test')
 const assert = require('node:assert/strict')
+const { chmodSync } = require('node:fs')
+const { join } = require('node:path')
 const { SCRIPTS, repo, runWorkflow } = require('./harness.cjs')
 
 function setUp(t, extra = {}) {
@@ -126,6 +128,34 @@ test('a tracked file the check rewrites is listed as unaccounted for, even when 
   const { r, args } = setUp(t, { checkCmd: 'echo "let written = 1" > a/x.ts' })
   const { result } = await runWorkflow('simplify', args, agents(r, { a: [[['a/x.ts']]], b: [[['b/y.ts']]] }))
   assert.deepEqual([result.commit.files, result.unaccountedFiles], [['a/x.ts', 'b/y.ts'], ['a/x.ts']])
+})
+
+test('an edit left by an applier that reported failure is unaccounted for, even in a file reported before', async (t) => {
+  const { r, args } = setUp(t)
+  const play = agents(r, { a: [[['a/x.ts']], [['a/x.ts']]] })
+  const { result } = await runWorkflow('simplify', args, (label, prompt) => {
+    const answer = play(label, prompt)
+    return label === 'apply:a@2' ? { applied: [], createdFiles: [], failed: [{ description: 'Simplify.', reason: 'Unsafe.' }] } : answer
+  })
+  assert.deepEqual([result.stopReason, result.changesApplied, result.unaccountedFiles], ['converged', 1, ['a/x.ts']])
+})
+
+test('what a commit hook rewrites is unaccounted for, without a check command too', async (t) => {
+  const { r, args } = setUp(t)
+  r.write('.git/hooks/pre-commit', '#!/bin/sh\necho "let hooked = 1" >> a/x.ts\ngit add a/x.ts\n')
+  chmodSync(join(r.root, '.git/hooks/pre-commit'), 0o755)
+  const { result } = await runWorkflow('simplify', args, agents(r, { a: [[['a/x.ts']]], b: [[['b/y.ts']]] }))
+  assert.deepEqual([result.commit.files, result.unaccountedFiles], [['a/x.ts', 'b/y.ts'], ['a/x.ts']])
+})
+
+test('a seed whose judge or applier never answers, or answers without it, is reported as failed', async (t) => {
+  const limit = Object.assign(new Error('cap'), { name: 'WorkflowAgentCapError' })
+  for (const [stage, act] of [['judge:seeds', () => null], ['judge:seeds', () => { throw limit }], ['apply:seeds', () => null], ['apply:seeds', () => ({ applied: [], createdFiles: [], failed: [] })]]) {
+    const { r, args } = setUp(t, { seeds: [{ kind: 'constraint', file: 'a/x.ts', symbol: 'x', description: 'x stays odd' }] })
+    const play = agents(r, {})
+    const { result } = await runWorkflow('simplify', args, (label, prompt) => (label.startsWith(stage) ? act() : play(label, prompt)))
+    assert.deepEqual([result.seeds.applied.length, result.seeds.rejected.length, result.seeds.failed.map((s) => s.description)], [0, 0, ['x stays odd']])
+  }
 })
 
 test('an enforcement a later round removed is reported as failed, and undone edits are not counted', async (t) => {
