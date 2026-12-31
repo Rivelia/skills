@@ -124,13 +124,15 @@ async function sh(cmd, label, phaseName) {
 
 const utf8Length = (s) => encodeURIComponent(s).replace(/%../g, '-').length
 
-// Reads an output too long to come back in one piece, checking the size of each part.
+// Reads an output too long to come back in one piece, checking that every part arrives whole.
 async function shLines(cmd, label, phaseName) {
-  const listed = await sh(`f=$(mktemp) && {\n${cmd}\n} > "$f"\necho "file $f"\nLC_ALL=C awk -v max=${(await hasDirectShell()) ? 12000 : 2500} '{ l = length($0) + 1; if (n && b + l > max) { print s, NR - 1, b; n = 0; b = 0 } if (!n) s = NR; n++; b += l } END { if (n) print s, NR, b }' "$f"`, label, phaseName)
+  const listed = await sh(`f=$(mktemp) || exit\n{\n${cmd}\n} > "$f" || { rm -f "$f"; exit 1; }\necho "file $f"\nLC_ALL=C awk -v max=${(await hasDirectShell()) ? 12000 : 2500} '{ l = length($0) + 1; if (n && b + l > max) { print s, NR - 1, b; n = 0; b = 0 } if (!n) s = NR; n++; b += l } END { if (n) print s, NR, b; print "lines", NR }' "$f"`, label, phaseName)
   const file = /^file (\/\S+)$/m.exec(listed?.out || '')?.[1]
   if (!file) return null
   const ranges = [...listed.out.matchAll(/^(\d+) (\d+) (\d+)$/gm)].map((m) => m.slice(1).map(Number))
-  const parts = await parallel(ranges.map(([start, end, bytes]) => async () => {
+  const listedLines = ranges.reduce((last, [start, end]) => (start === last + 1 ? end : NaN), 0)
+  const isWhole = listedLines === Number(/^lines (\d+)$/m.exec(listed.out)?.[1])
+  const parts = await parallel((isWhole ? ranges : []).map(([start, end, bytes]) => async () => {
     for (let attempt = 1; attempt <= 3; attempt++) {
       const r = await sh(`sed -n '${start},${end}p' ${file}`, `${label} ${start}-${end}`, phaseName)
       if (r && r.out.split('\n').length === end - start + 1 && utf8Length(r.out) === bytes - 1) return r.out.split('\n')
@@ -138,7 +140,7 @@ async function shLines(cmd, label, phaseName) {
     return null
   }))
   await sh(`rm -f ${file}`, `${label} done`, phaseName)
-  return parts.every(Boolean) ? parts.flat() : null
+  return isWhole && parts.every(Boolean) ? parts.flat() : null
 }
 
 const COMMENT_SYNTAX = {
@@ -689,7 +691,7 @@ if (seeds.length) {
       for (const seed of approved) dispatchedTargets.add(seed.file)
       return applySerially(() => run(seedApplyPrompt(approved), { label: `apply:seeds ${prev.name}`, phase: 'Seeds', schema: SEED_APPLY_SCHEMA, ...seedApplyOpts })).then((r) => {
         if (!r) {
-          for (const seed of approved) seedFailed.push({ ...seed, reason: 'the applier died' })
+          for (const seed of approved) seedFailed.push({ ...seed, reason: 'the applier died', partial: true })
           return
         }
         for (const a of r.applied) {
@@ -703,7 +705,7 @@ if (seeds.length) {
         }
         const reported = new Set([...r.applied, ...r.failed].map(x => x.index))
         for (const seed of approved) {
-          if (!reported.has(seed.index)) seedFailed.push({ ...seed, reason: 'the applier did not report it' })
+          if (!reported.has(seed.index)) seedFailed.push({ ...seed, reason: 'the applier did not report it', partial: true })
         }
         const created = (r.createdFiles ?? []).filter(f => !known.has(f))
         for (const f of created.filter(f => !EXCLUDE_RE.test(f))) {
@@ -728,7 +730,7 @@ if (seeds.length) {
   log(`seed stage: ${seedsApproved} approved, ${seedChanges.length} applied, ${seedRejected.length} rejected, ${seedFailed.length} failed`)
 }
 
-const changedSinceSweep = new Set()
+const changedSinceSweep = new Set(seedChanges.flatMap(c => c.files).filter(f => known.has(f)))
 let sweepBatches = []
 
 // Every changed file was read again by its own batch, so only changes that span
@@ -1020,7 +1022,9 @@ unsettled('simplify', stopReason, edited)
 if (!input.skipComments && closingSkipped && commentFiles.length) say(`The closing comment pass did not run: ${closingSkipped}, so the comments the appliers wrote are still in the tree.`)
 if (closingError) say(`The closing comment pass failed (${closingError}), so the comments the appliers wrote may still be in the tree.`)
 if (closingComments?.commit && !closingComments.commit.clean) say(`The closing comment pass left its deletions uncommitted in the working tree: ${closingComments.commit.reason}.`, true)
-if (seedFailed.length) say(`${seedFailed.length} seed(s) were never applied, because their judge or applier died or the applier skipped them; they are listed under \`seeds.failed\`.`)
+const partialSeeds = seedFailed.filter(s => s.partial).length
+if (seedFailed.length > partialSeeds) say(`${seedFailed.length - partialSeeds} seed(s) were not applied, because their judge died or the applier could not; they are listed under \`seeds.failed\`.`)
+if (partialSeeds) say(`The applier of ${partialSeeds} seed(s) died or did not account for them, so part of their edits may be in the code; they are marked \`partial\` under \`seeds.failed\`.`, true)
 if (!commit.clean) say(`Some of the run's changes may sit uncommitted in the working tree: ${commit.reason}.`, true)
 if (unanalyzedFiles.length) {
   say(`These files were never analysed because their batch's agents kept dying or were skipped${stopReason.startsWith('all-batches-abandoned') ? '' : ', so the rest of the scope could still converge'}: ${paths(unanalyzedFiles)}.`)
@@ -1075,7 +1079,7 @@ return {
     approved: seedsApproved,
     applied: seedChanges,
     rejected: seedRejected.map(({ kind, file, symbol, description, reason }) => ({ kind, file, symbol, description, reason })),
-    failed: seedFailed.map(({ kind, file, symbol, description, reason }) => ({ kind, file, symbol, description, reason })),
+    failed: seedFailed.map(({ kind, file, symbol, description, reason, partial = false }) => ({ kind, file, symbol, description, reason, partial })),
   },
   comments: { opening: openingComments, closing: closingComments },
   commit,

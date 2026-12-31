@@ -62,8 +62,9 @@ function repo(files) {
 
 // Runs a workflow script against `answer(label, prompt, opts)`, which plays every
 // agent. `direct` gives the script a shell of its own, as Vulcain does; without
-// it the agents asked to relay a command run it.
-async function runWorkflow(name, args, answer, { direct = true } = {}) {
+// it the agents asked to relay a command run it, and `relayed` may alter what they
+// hand back.
+async function runWorkflow(name, args, answer, { direct = true, relayed = (_, output) => output } = {}) {
   const calls = []
   const logs = []
   const commands = []
@@ -72,7 +73,7 @@ async function runWorkflow(name, args, answer, { direct = true } = {}) {
     const call = { label: opts.label, phase: opts.phase, prompt, opts }
     calls.push(call)
     const relay = /Run exactly this command, once, and do nothing else:\n\n([\s\S]*)$/.exec(prompt)
-    if (relay) return { output: shell(relay[1]) }
+    if (relay) return { output: relayed(opts.label, shell(relay[1])) }
     return answer(opts.label, prompt, opts)
   }
   const parallel = (thunks) => Promise.all(thunks.map(async (t) => { try { return await t() } catch { return null } }))

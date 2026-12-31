@@ -21,7 +21,7 @@ Report, in this order:
 10. `finalComments`, by `WORKFLOW-REPORT.md`: its `mustKills.reported` are left for the user.
 
 Then the notes that apply:
-- `closingSkipped`, prominently: the closing stages stopped there.
+- `failedStages`, prominently: what each left undone, a `closingSkipped` being where the closing stages stopped.
 - `agentLimit`, prominently and quoted: it ended the run, so agents reported dead after it never ran, the tree may be dirty, and only a fresh run can go on.
 - `checksConfigured` false: every fix was verified only by reading.
 - `possiblyDirty`, prominently: these paths may hold partial hunks, or, for an entry in parentheses, nobody knows which do. The user must look at `git status`.

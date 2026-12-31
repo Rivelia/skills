@@ -87,6 +87,19 @@ test('seeds are judged, applied and committed', async (t) => {
   assert.deepEqual(result.touchedFiles, ['a/x.ts'])
 })
 
+test('a seed applied across batches gets the sweep over what it changed', async (t) => {
+  const { r, args } = setUp(t, { seeds: [{ kind: 'debt', file: 'a/x.ts', symbol: 'x', description: 'Share it.' }] })
+  const play = agents(r, {})
+  const { result, labelled } = await runWorkflow('simplify', args, (label, prompt) => {
+    if (!label.startsWith('apply:seeds')) return play(label, prompt)
+    r.write('a/x.ts', 'let shared = 1\n')
+    r.write('b/y.ts', 'let shared = 2\n')
+    return { applied: [{ index: 0, description: 'Shared.', files: ['a/x.ts', 'b/y.ts'], kind: 'reshape', where: '' }], createdFiles: [], failed: [] }
+  })
+  assert.equal(result.sweeps, 1)
+  assert.ok(labelled(/^find:sweep/)[0].prompt.includes('- a/x.ts\n- b/y.ts'))
+})
+
 test('standalone, only files with a comment in scope reach Comment Sicko', async (t) => {
   const { r, args } = setUp(t)
   r.write('b/y.ts', "import '#lib/y'\n// why\nlet y = 1\n")

@@ -84,6 +84,30 @@ test('a high fix found by the confirmation reopens the loop, a medium one does n
   }
 })
 
+test('a file whose finding lost its skeptic, or whose finder died, is never set aside as clean', async (t) => {
+  const { r, args } = setUp(t)
+  const always = Array.from({ length: 50 }, () => [{ file: 'a.ts', severity: 'high' }])
+  const { result, labelled } = await runWorkflow('mergeReady', args, agents(r, always, {
+    extra: (label) => (label.startsWith('technical') || label === 'find: b.ts' ? null : undefined),
+  }))
+  assert.equal(result.stopReason, 'max-rounds')
+  const lastScout = labelled(/^scout/).at(-1).prompt
+  assert.ok(lastScout.includes('- a.ts\n- b.ts') && !lastScout.includes('- c.ts'))
+})
+
+test('the confirmation finder also reads the files the loop deleted', async (t) => {
+  const { r, args } = setUp(t)
+  const fix = (severity) => [{ file: 'a.ts', severity }]
+  const play = agents(r, [fix('high'), fix('high'), fix('low')])
+  let fixes = 0
+  const { labelled } = await runWorkflow('mergeReady', args, (label, prompt, opts) => {
+    if (!label.startsWith('implement') || ++fixes < 3) return play(label, prompt, opts)
+    r.git('rm', '-q', 'a.ts')
+    return { results: [{ id: Number(/Finding #(\d+)/.exec(prompt)[1]), outcome: 'applied', commitSha: r.commit('fix: drop a'), reason: '', excludedKind: null, plan: '', notes: '' }] }
+  })
+  assert.match(labelled(/^find: loop-changes/)[0]?.prompt || '', /^- a\.ts$/m)
+})
+
 test('three rounds of production fixes in one file bring a design review, whose costs stop the loop', async (t) => {
   const { r, args } = setUp(t, { checkCmd: 'true' })
   const again = [{ file: 'a.ts', severity: 'high' }]
@@ -134,6 +158,51 @@ test('debt refactors and flags over the fixes reach simplify as seeds, and the r
   assert.deepEqual(labelled(/^sicko/).map((c) => c.label), ['sicko:b.ts@after simplify'])
   assert.deepEqual(result.possiblyDirty, [])
 })
+
+test('what an applier that died half way left in the commit gets a closing review', async (t) => {
+  const { r, args } = setUp(t)
+  const { result } = await runWorkflow('mergeReady', args, agents(r, [[]], {
+    debt: { refactors: [{ file: 'b.ts', symbol: 'v', description: 'Twice.' }], decisions: [] },
+    extra: (label) => {
+      if (label.startsWith('judge:seeds')) return { verdicts: [{ index: 0, approved: true, reason: '' }] }
+      if (label.startsWith('apply:seeds')) { r.write('c.ts', 'let half = 1\n'); return null }
+      if (label === 'commit simplify') { r.commit('simplify'); return { discarded: [], problem: '' } }
+    },
+  }))
+  assert.deepEqual(result.closingReview.files, ['c.ts'])
+  assert.ok(result.simplify.result.reportLines.some((l) => l.prominent && /may be in the code/.test(l.text)))
+})
+
+test('a stage that failed after the loop converged is listed in failedStages', async (t) => {
+  for (const [dead, expected] of [[/^debt review$/, /debt reviewer died/], [/^commit simplify$/, /left the tree dirty/], [/^scout @closing$/, /scout of the closing review died/], [/^nobody$/, null]]) {
+    const { r, args } = setUp(t)
+    const { result } = await runWorkflow('mergeReady', args, agents(r, [[]], {
+      debt: { refactors: [{ file: 'b.ts', symbol: 'v', description: 'Twice.' }], decisions: [] },
+      extra: (label) => {
+        if (dead.test(label)) return null
+        if (label.startsWith('judge:seeds')) return { verdicts: [{ index: 0, approved: true, reason: '' }] }
+        if (label.startsWith('apply:seeds')) { r.write('b.ts', 'let once = 1\n'); return { applied: [{ index: 0, description: 'Merged.', files: ['b.ts'], kind: 'reshape', where: '' }], createdFiles: [], failed: [] } }
+        if (label === 'commit simplify') { r.commit('simplify'); return { discarded: [], problem: '' } }
+      },
+    }))
+    assert.equal(result.stopReason, 'converged')
+    assert.equal(result.failedStages.length, expected ? 1 : 0, String(dead))
+    if (expected) assert.match(result.failedStages[0], expected)
+  }
+})
+
+for (const [name, cut] of [['a part', (lines) => lines.filter((_, i) => i !== 2)], ['its end', (lines) => lines.slice(0, 3)]]) {
+  test(`a file list relayed without ${name} is refused`, async (t) => {
+    const { r, args } = setUp(t)
+    for (let i = 0; i < 400; i++) r.write(`many/file-${i}.ts`, 'let v = 1\n')
+    r.commit('more')
+    const { result } = await runWorkflow('mergeReady', args, () => { throw new Error('no agent expected') }, {
+      direct: false,
+      relayed: (label, output) => (label.startsWith('list files.') ? cut(output.split('\n')).join('\n') + (name === 'its end' ? '\n::exit:: 0\n' : '') : output),
+    })
+    assert.equal(result.stopReason, 'prepare-failed')
+  })
+}
 
 test('uncommitted changes stop the launch untouched', async (t) => {
   const { r, args } = setUp(t)

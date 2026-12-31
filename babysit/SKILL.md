@@ -15,17 +15,17 @@ An argument is an MR: `!988`, `988` or its URL. Without one, take the MR of the 
 
 ## 2. Give each MR a worktree
 
-The MR whose source branch the session has checked out runs in place. Any other gets a worktree at `origin/<source_branch>`, on a local branch tracking it, set up with the project's command (AGENTS.md names it); push from it with `git push origin HEAD:<source_branch>`, since another session's worktree may hold the branch. Some harnesses block a session started in a worktree from writing to another: tell the user to start those MRs from a session without one.
+The MR whose source branch the session has checked out runs in place. Any other gets a worktree at `origin/<source_branch>`, on a local branch tracking it, set up with the project's command (AGENTS.md names it); push from it with `git push origin HEAD:<source_branch>`, since another session's worktree may hold the branch, plus `--force-with-lease=<source_branch>:<the sha origin had when you rebased>` after a rebase. Some harnesses block a session started in a worktree from writing to another: tell the user to start those MRs from a session without one.
 
 When `detailed_merge_status` is `need_rebase` or `conflict`, first rebase onto the target branch. Ask the user about a conflict that needs a judgement call.
 
 ## 3. Run merge-ready on each
 
-Load the `merge-ready-workflow` skill once, for scope `branch`, then launch one Workflow per MR, all at once, each with its own worktree as `root`, `base` and `loopStart`. Handle each result as it comes, by the skill's report rules.
+Load the `merge-ready-workflow` skill once, for scope `branch`, then launch one Workflow per MR, all at once, each with its own worktree as `root`, its `loopStart`, and as `base` the merge base of HEAD and `origin/<target_branch>`, freshly fetched: a stacked MR does not target the default branch. Handle each result as it comes, by the skill's report rules.
 
 **Hold** the MR and ask the user when:
 
-- `stopReason` is not `converged`, or `possiblyDirty` is non-empty;
+- `stopReason` is not `converged`, or `possiblyDirty` or `failedStages` is non-empty;
 - a `not_fixed` finding needs a design choice;
 - a `MUST KILL` refactor is left for the user, or an encoding is unenforced;
 - the debt review lists a decision.
@@ -36,7 +36,7 @@ Apply a `not_fixed` finding that comes with a concrete plan yourself, and run it
 
 ## 4. Push
 
-Push only a HEAD a merge-ready run ended on. Any later commit first goes through a new run whose scope is that HEAD, so it covers only what is unseen: a `not_fixed` plan, a change from the user's answer, your own fix to the run's output, a pipeline fix, a conflict resolution. Read its result as in step 3; checks and browser verification do not replace it. Only two things need no run: a rebase without conflicts, and a lint, formatting or syntax fix that leaves behaviour unchanged.
+Push only a HEAD a merge-ready run ended on. Any later commit first goes through a new run whose scope is that HEAD, so it covers only what is unseen: a `not_fixed` plan, a change from the user's answer, your own fix to the run's output, a pipeline fix. Read its result as in step 3; checks and browser verification do not replace it. After a rebase with conflicts that HEAD is gone, so the resolution gets a narrower review instead: follow [adversarial-review-workflow](../adversarial-review-workflow/SKILL.md) with scope `branch`, the `base` of step 3 and one dimension, over only the files that had conflicts. Only two things need no run: a rebase without conflicts, and a lint, formatting or syntax fix that leaves behaviour unchanged.
 
 Push with the hooks, never `--no-verify`. A pre-push hook running the whole suite can time out while other workflows load the machine: rerun each failing file alone. When it passes and the diff does not touch it, push again, waiting for the load to drop if need be. When it fails alone too, fix it in the MR's worktree.
 

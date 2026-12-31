@@ -19,11 +19,11 @@ One Workflow, [simplify.mjs](simplify.mjs), does all of it, lists the files itse
    - `codebase`: none.
 
 2. **Describe the project**, omitting what you cannot find or trust.
-   - `checkCmd`: one non-interactive command for the whole project, preferably typecheck `&&` tests, never a watch mode. Run it once: failing is fine, but discard a command that cannot run.
+   - `checkCmd`: one non-interactive command for the whole project, preferably typecheck `&&` tests, never a watch mode. Confirm it exists; do not run it, the workflow does when it needs to.
    - `pruneExts`: the repo's source extensions that carry comments, e.g. `[".ts", ".svelte"]`, whatever the diff holds.
    - `excludePattern`, only when the default lets build output, generated or vendored code of this repo through (for `codebase`, look at the top-level directories and `.gitattributes`): an extended regex, with no single quote or POSIX class, that replaces `DEFAULT_EXCLUDE` in `simplify.mjs`, so start from it.
 
-3. **Commit the user's work**, once `base` is resolved: the workflow commits or discards what is uncommitted. If `git status --porcelain` prints anything, first look at the untracked files. When one looks like a secret or a scratch file (`.env*`, a key, credentials, a `tmp` or `scratch` name) or an output of the check you just ran, list them, ask the user and stop; what they want kept out goes in `.gitignore`, `.git/info/exclude` or out of the tree. Have check outputs ignored rather than deleted: the workflow runs the check again. Then `git add -A` and `git commit -m "wip: work in progress before simplify"`, with no trailers. That commit is `W`. Launch only once `git status --porcelain` prints nothing.
+3. **Commit the user's work**, once `base` is resolved: the workflow commits or discards what is uncommitted. If `git status --porcelain` prints anything, first look at the untracked files. When one looks like a secret or a scratch file (`.env*`, a key, credentials, a `tmp` or `scratch` name), list them, ask the user and stop; what they want kept out goes in `.gitignore`, `.git/info/exclude` or out of the tree. Then `git add -A` and `git commit -m "wip: work in progress before simplify"`, with no trailers. That commit is `W`. Launch only once `git status --porcelain` prints nothing.
 
 4. **Locate the scripts**: `simplify.mjs` beside this file, `no-comments.mjs` in the sibling `no-comments` folder. Resolve them with `readlink -f`. If one is missing, name the skill to install and stop.
 

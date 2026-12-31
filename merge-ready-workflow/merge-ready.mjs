@@ -412,13 +412,15 @@ async function sh(cmd, label, phaseName) {
 
 const utf8Length = (s) => encodeURIComponent(s).replace(/%../g, '-').length
 
-// Reads an output too long to come back in one piece, checking the size of each part.
+// Reads an output too long to come back in one piece, checking that every part arrives whole.
 async function shLines(cmd, label, phaseName) {
-  const listed = await sh(`f=$(mktemp) && {\n${cmd}\n} > "$f"\necho "file $f"\nLC_ALL=C awk -v max=${(await hasDirectShell()) ? 12000 : 2500} '{ l = length($0) + 1; if (n && b + l > max) { print s, NR - 1, b; n = 0; b = 0 } if (!n) s = NR; n++; b += l } END { if (n) print s, NR, b }' "$f"`, label, phaseName)
+  const listed = await sh(`f=$(mktemp) || exit\n{\n${cmd}\n} > "$f" || { rm -f "$f"; exit 1; }\necho "file $f"\nLC_ALL=C awk -v max=${(await hasDirectShell()) ? 12000 : 2500} '{ l = length($0) + 1; if (n && b + l > max) { print s, NR - 1, b; n = 0; b = 0 } if (!n) s = NR; n++; b += l } END { if (n) print s, NR, b; print "lines", NR }' "$f"`, label, phaseName)
   const file = /^file (\/\S+)$/m.exec(listed?.out || '')?.[1]
   if (!file) return null
   const ranges = [...listed.out.matchAll(/^(\d+) (\d+) (\d+)$/gm)].map((m) => m.slice(1).map(Number))
-  const parts = await parallel(ranges.map(([start, end, bytes]) => async () => {
+  const listedLines = ranges.reduce((last, [start, end]) => (start === last + 1 ? end : NaN), 0)
+  const isWhole = listedLines === Number(/^lines (\d+)$/m.exec(listed.out)?.[1])
+  const parts = await parallel((isWhole ? ranges : []).map(([start, end, bytes]) => async () => {
     for (let attempt = 1; attempt <= 3; attempt++) {
       const r = await sh(`sed -n '${start},${end}p' ${file}`, `${label} ${start}-${end}`, phaseName)
       if (r && r.out.split('\n').length === end - start + 1 && utf8Length(r.out) === bytes - 1) return r.out.split('\n')
@@ -426,7 +428,7 @@ async function shLines(cmd, label, phaseName) {
     return null
   }))
   await sh(`rm -f ${file}`, `${label} done`, phaseName)
-  return parts.every(Boolean) ? parts.flat() : null
+  return isWhole && parts.every(Boolean) ? parts.flat() : null
 }
 
 const COMMENT_SYNTAX = {
@@ -617,7 +619,7 @@ async function scoutRound(round, inScope) {
 const loopBase = LOOP_START || launch?.head
 
 async function filesTheLoopChanged() {
-  const listed = await shLines(`${GIT} diff --name-only ${loopBase} HEAD | while IFS= read -r f; do [ ! -f "$f" ] || echo "$f"; done`, 'list loop changes', 'Review')
+  const listed = await shLines(`${GIT} diff --no-renames --name-only ${loopBase} HEAD`, 'list loop changes', 'Review')
   return listed || [...new Set([...allFixes.flatMap((f) => f.files), ...commentTouched])].sort()
 }
 
@@ -635,9 +637,13 @@ function confirmationDimension(files) {
 function updateStreaks(inScope, dimensions, review, fixed) {
   const failed = new Set(review.finderFailures || [])
   const expand = (entry) => (entry.endsWith('/') ? inScope.filter((f) => f.startsWith(entry)) : [entry])
-  const reviewed = new Set(dimensions.filter((d) => !failed.has(d.key)).flatMap((d) => d.files.flatMap(expand)))
-  const flagged = new Set((review.findings || []).filter((f) => f.status === 'confirmed').map((f) => f.file))
-  for (const f of reviewed) cleanStreak.set(f, flagged.has(f) ? 0 : (cleanStreak.get(f) || 0) + 1)
+  const filesOf = (dims) => new Set(dims.flatMap((d) => d.files.flatMap(expand)))
+  const unread = filesOf(dimensions.filter((d) => failed.has(d.key)))
+  const flagged = new Set((review.findings || []).filter((f) => f.status !== 'refuted').map((f) => f.file))
+  for (const f of filesOf(dimensions)) {
+    if (flagged.has(f)) cleanStreak.delete(f)
+    else if (!unread.has(f)) cleanStreak.set(f, (cleanStreak.get(f) || 0) + 1)
+  }
   for (const f of fixed.flatMap((x) => x.files || [])) cleanStreak.delete(f)
 }
 
@@ -1029,8 +1035,10 @@ if (simplify.ran && !simplify.result.commit?.clean) {
     closingSkipped = `the comment pass after simplify failed: ${apFailure}`
   } else {
     const afterHead = ap.result?.head || simplify.result.head || preSimplify
+    const seedsDone = simplify.result.seeds || { applied: [], failed: [] }
     const reshapeFiles = [...new Set([
-      ...(simplify.result.seeds?.applied || []).flatMap((c) => c.files || []),
+      ...seedsDone.applied.flatMap((c) => c.files || []),
+      ...(seedsDone.failed.some((s) => s.partial) ? simplify.result.commit.files : []),
       ...(ap.result?.fixFiles || []),
     ])].sort()
     if (!reshapeFiles.length) {
@@ -1080,6 +1088,14 @@ if (!closingReview.ran && !closingReview.skipped) {
   closingReview.skipped = closingSkipped || `simplify did not run (${simplify.skipped})`
 }
 
+const failedStages = [
+  debtReview.error,
+  simplify.error,
+  closingSkipped,
+  closingReview.error,
+  closingReview.review?.finderFailures?.length && `finder(s) ${closingReview.review.finderFailures.join(', ')} of the closing review failed`,
+].filter(Boolean)
+
 log(`done: ${rounds.length} review round(s), stop reason ${stopReason}, ${allFixes.length} fix(es) in the loop, simplify ${simplify.ran ? 'ran' : `skipped (${simplify.skipped})`}, closing review ${closingReview.ran ? 'ran' : `skipped (${closingReview.skipped})`}`)
 
 return {
@@ -1094,6 +1110,7 @@ return {
   rounds,
   designReviews,
   possiblyDirty: [...allPossiblyDirty],
+  failedStages,
   seedsComments,
   debtReview,
   simplify,
