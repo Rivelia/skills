@@ -9,7 +9,7 @@ One Workflow, [simplify.mjs](simplify.mjs), does all of it, lists the files itse
 
 ## Steps
 
-1. **Resolve the arguments**: a scope, then optionally a model with its effort (`low`, `medium`, `high`, `xhigh`, `max`). When one is missing or makes no sense, or a model comes without an effort, ask the user and stop: the pairing is theirs to choose. The scope is a name below, or a commit-ish where the work starts (the `since` scope). The override drives the finders and appliers; the judges, the fix-up and the comment passes keep their models.
+1. **Resolve the arguments**: a scope, then optionally a model with its effort (`low`, `medium`, `high`, `xhigh`, `max`). Without a scope, when an argument makes no sense, or when a model comes without an effort, ask the user and stop: the pairing is theirs to choose. The scope is a name below, or a commit-ish where the work starts (the `since` scope). The override drives the finders and appliers; the judges, the fix-up and the comment passes keep their models.
 
    `base` is the commit bounding the diff:
    - `uncommitted`: `git rev-parse HEAD`.
@@ -36,6 +36,6 @@ One Workflow, [simplify.mjs](simplify.mjs), does all of it, lists the files itse
    })
    ```
 
-   If the run dies (a session limit, a killed task), never resume it with `resumeFromRunId`: relaunch it with the same arguments and the `base` of the launch args in its `journal.jsonl`, since `uncommitted` or `HEAD~3` would now point into its commits. Show the user anything it left uncommitted before step 3 commits it.
+   If the run dies (a session limit, a killed task), never resume it with `resumeFromRunId`: relaunch it with the same arguments and the `base` of the launch args in its `journal.jsonl`, since `uncommitted` or `HEAD~3` would now point into its commits. Show the user anything it left uncommitted before step 3 commits it. If its opening comment pass committed but simplify did not, the flags and constraints that pass found are unapplied and their comments gone: list them to the user from its audit agents' results in the journal.
 
 6. **Report** by [REPORT.md](REPORT.md). Name `W` when step 3 made one. End with the final HEAD and the command that simplifies only what comes after it, `/simplify-workflow <sha>`.

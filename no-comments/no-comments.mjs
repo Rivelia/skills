@@ -299,6 +299,27 @@ async function sh(cmd, label, phaseName) {
   return null
 }
 
+const utf8Length = (s) => encodeURIComponent(s).replace(/%../g, '-').length
+
+// Reads an output too long to come back in one piece, checking that every part arrives whole.
+async function shLines(cmd, label, phaseName) {
+  const listed = await sh(`f=$(mktemp) || exit\n{\n${cmd}\n} > "$f" || { rm -f "$f"; exit 1; }\necho "file $f"\nLC_ALL=C awk -v max=${(await hasDirectShell()) ? 12000 : 2500} '{ l = length($0) + 1; if (n && b + l > max) { print s, NR - 1, b; n = 0; b = 0 } if (!n) s = NR; n++; b += l } END { if (n) print s, NR, b; print "lines", NR }' "$f"`, label, phaseName)
+  const file = /^file (\/\S+)$/m.exec(listed?.out || '')?.[1]
+  if (!file) return null
+  const ranges = [...listed.out.matchAll(/^(\d+) (\d+) (\d+)$/gm)].map((m) => m.slice(1).map(Number))
+  const listedLines = ranges.reduce((last, [start, end]) => (start === last + 1 ? end : NaN), 0)
+  const isWhole = listedLines === Number(/^lines (\d+)$/m.exec(listed.out)?.[1])
+  const parts = await parallel((isWhole ? ranges : []).map(([start, end, bytes]) => async () => {
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      const r = await sh(`sed -n '${start},${end}p' ${file}`, `${label} ${start}-${end}`, phaseName)
+      if (r && r.out.split('\n').length === end - start + 1 && utf8Length(r.out) === bytes - 1) return r.out.split('\n')
+    }
+    return null
+  }))
+  await sh(`rm -f ${file}`, `${label} done`, phaseName)
+  return isWhole && parts.every(Boolean) ? parts.flat() : null
+}
+
 // A direct command is killed after ten minutes, with everything it started, and
 // some checks last longer: this one runs as a background job.
 async function runCheck(command, label, phaseName) {
@@ -322,24 +343,26 @@ async function runCheck(command, label, phaseName) {
   return r && { passed: r.code === 0, output: r.out }
 }
 
-async function readTree(label, since) {
-  const r = await sh(`echo "head $(git rev-parse HEAD)"\ngit -c core.quotePath=false status --porcelain --untracked-files=all | head -n 100 | sed 's/^/dirty /'${since ? `\ngit -c core.quotePath=false diff --name-only --no-renames ${since} HEAD | sed 's/^/file /'` : ''}`, label, 'Commit')
+async function readTree(label) {
+  const r = await sh(`echo "head $(git rev-parse HEAD)"\ngit -c core.quotePath=false status --porcelain --untracked-files=all | head -n 100 | sed 's/^/dirty /'`, label, 'Commit')
   const after = (word) => r.out.split('\n').filter((l) => l.startsWith(`${word} `)).map((l) => l.slice(word.length + 1))
   const head = r && after('head')[0]
-  return /^[0-9a-f]{40,64}$/.test(head || '') ? { head, dirty: after('dirty').map((l) => l.slice(3)), files: after('file') } : null
+  return /^[0-9a-f]{40,64}$/.test(head || '') ? { head, dirty: after('dirty').map((l) => l.slice(3)) } : null
 }
 
 async function commitTree(prompt, label) {
   const nothing = { committed: false, commitSha: null, files: [], discarded: [], reason: 'nothing changed', clean: true }
   const before = await readTree(`${label} tree`)
-  if (before && !before.dirty.length) return { commit: nothing, head: before.head }
+  if (!before) return { commit: { ...nothing, reason: 'the tree could not be read, so nothing was committed', clean: false }, head: null }
+  if (!before.dirty.length) return { commit: nothing, head: before.head }
   const r = await run(prompt, { label, phase: 'Commit', schema: COMMIT_SCHEMA, ...COMMIT_OPTS })
-  const after = await readTree(`${label} result`, before?.head)
-  if (!after) return { commit: { ...nothing, reason: 'the tree could not be read after the commit', clean: false }, head: null }
-  const committed = !before || after.head !== before.head
+  const after = await readTree(`${label} result`)
+  const committed = after && after.head !== before.head
+  const files = committed ? await shLines(`git -c core.quotePath=false diff --name-only --no-renames ${before.head} HEAD`, `${label} files`, 'Commit') : []
+  if (!after || !files) return { commit: { ...nothing, reason: 'what the commit holds could not be read', clean: false }, head: null }
   const clean = !after.dirty.length
   const reason = committed && clean ? null : !r ? 'the commit agent died' : r.problem || (clean ? 'only check outputs were left' : `left uncommitted: ${after.dirty.join(', ')}`)
-  return { commit: { committed, commitSha: committed ? after.head : null, files: after.files, discarded: r?.discarded || [], reason, clean }, head: after.head }
+  return { commit: { committed, commitSha: committed ? after.head : null, files, discarded: r?.discarded || [], reason, clean }, head: after.head }
 }
 
 function batchesOf(list, size) {

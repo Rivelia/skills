@@ -605,7 +605,7 @@ async function commentPass(mode, files, base, tag) {
 function commentFailure(pass) {
   if (pass.error) return pass.error
   const commit = pass.result?.commit
-  return commit && !commit.clean ? `its commit left the tree dirty (${commit.reason})` : null
+  return commit && !commit.clean ? `its commit is incomplete or could not be read (${commit.reason})` : null
 }
 
 let passBase = BASE
@@ -660,7 +660,7 @@ async function runTriage(round, candidates, findings, threshold) {
     triage.productionIds = candidates
       .filter((f) => {
         const verdicts = t.verdicts.filter((v) => v.id === f.id)
-        return !verdicts.length || verdicts.some(isProduction)
+        return !verdicts.length || verdicts.some((v) => !v.kinds.length || isProduction(v))
       })
       .map((f) => f.id)
   }
@@ -1026,7 +1026,7 @@ if (stopReason !== 'converged') {
 }
 
 if (simplify.ran && !simplify.result.commit?.clean) {
-  closingSkipped = `simplify's commit left the tree dirty (${simplify.result.commit?.reason})`
+  closingSkipped = `simplify's commit is incomplete or could not be read (${simplify.result.commit?.reason})`
 } else if (simplify.ran) {
   phase('Comments')
   const ap = await commentPass('full', simplify.result.touchedFiles || [], preSimplify, 'after simplify')
@@ -1107,6 +1107,7 @@ const failedStages = [
   ...childFailures('the comment pass after simplify', afterSimplifyComments),
   closingSkipped,
   closingReview.error,
+  closingReview.review?.findings.some((f) => canJustifyAnotherRound(f) && [f.status, f.outcome].includes('agent_failed')) && 'an agent of the closing review died, leaving a medium or higher finding unverified or unfixed',
   closingReview.review?.finderFailures?.length && `finder(s) ${closingReview.review.finderFailures.join(', ')} of the closing review failed`,
   ...childFailures('the final comment pass', finalComments),
 ].filter(Boolean)

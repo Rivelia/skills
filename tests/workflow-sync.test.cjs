@@ -55,8 +55,8 @@ function declaration(path, name) {
 
 for (const [names, holders] of [
   [['shellQuote', 'RELAY_SCHEMA', 'parseShell', 'runDirectly', 'hasDirectShell', 'sh'], 4],
-  [['runCheck'], 3],
-  [['readTree', 'commitTree', 'shLines', 'utf8Length', 'COMMENT_SYNTAX', 'COMMENT_SCAN', 'scanComments'], 2],
+  [['runCheck', 'shLines', 'utf8Length'], 3],
+  [['readTree', 'commitTree', 'COMMENT_SYNTAX', 'COMMENT_SCAN', 'scanComments'], 2],
 ]) {
   for (const name of names) {
     test(`every workflow script that declares ${name} declares the same one`, () => {

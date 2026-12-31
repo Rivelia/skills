@@ -74,7 +74,7 @@ test('a batch whose applier edits without reporting it is read again', async (t)
 test('a failing check reaches the fix-up with its output, and what failed before is reported', async (t) => {
   const { r, args } = setUp(t, { checkCmd: 'echo "y.ts broke"; exit 1' })
   const play = agents(r, { a: [[['a/x.ts']]] })
-  const { result, labelled } = await runWorkflow('simplify', args, (label, prompt) => (label === 'fix:simplify' ? { fixed: [], remaining: [], preexisting: [{ file: 'y.ts', message: 'red' }] } : play(label, prompt)))
+  const { result, labelled } = await runWorkflow('simplify', args, (label, prompt) => (label === 'fix:simplify' ? { fixed: [], remaining: [], preexisting: [{ file: 'y.ts', message: 'red' }], files: [] } : play(label, prompt)))
   assert.match(labelled(/^fix:/)[0].prompt, /y\.ts broke/)
   assert.ok(result.reportLines.some((l) => /already failed before the run/.test(l.text)))
 })
@@ -107,6 +107,50 @@ test('an applier that reports changes it never made neither loops nor counts', a
   assert.deepEqual([result.stopReason, result.iterations, result.changesApplied, result.commit.committed], ['converged', 1, 0, false])
 })
 
+test('what the fix-up edits is listed as unaccounted for, even in a file an applier reported', async (t) => {
+  const { r, args } = setUp(t, { checkCmd: 'grep -q repaired a/x.ts' })
+  const play = agents(r, { a: [[['a/x.ts']]] })
+  const { result } = await runWorkflow('simplify', args, (label, prompt) => {
+    if (label !== 'fix:simplify') return play(label, prompt)
+    r.write('a/x.ts', 'let repaired = 1\n')
+    return { fixed: ['It.'], remaining: [], preexisting: [], files: ['a/x.ts'] }
+  })
+  assert.deepEqual([result.verification, result.unresolvedCheckFailures, result.unaccountedFiles], ['ran', [], ['a/x.ts']])
+})
+
+for (const [name, relayed] of [
+  ['the tree before it', (label, output) => (label.startsWith('commit simplify tree.') ? '' : output)],
+  ['part of its files', (label, output) => (label.startsWith('commit simplify') ? output.replace(/^.*stray\.ts\n/gm, '') : output)],
+]) {
+  test(`a commit is not reported clean when ${name} could not be read`, async (t) => {
+    const { r, args } = setUp(t)
+    const play = agents(r, { a: [[['a/x.ts']]] })
+    const { result } = await runWorkflow('simplify', args, (label, prompt) => {
+      if (label.startsWith('apply')) r.write('stray.ts', 'let stray = 1\n')
+      return play(label, prompt)
+    }, { direct: false, relayed })
+    assert.equal(result.commit.clean, false)
+    assert.ok(result.reportLines.some((l) => l.prominent && l.text.includes('could not be read')))
+  })
+}
+
+test('uncommitted changes stop the launch untouched', async (t) => {
+  const { r, args } = setUp(t)
+  const head = r.git('rev-parse', 'HEAD')
+  r.write('mine.ts', 'work in progress\n')
+  const { result } = await runWorkflow('simplify', args, () => { throw new Error('no agent expected') })
+  assert.equal(result.skipped, 'prepare-failed')
+  assert.match(result.error, /mine\.ts/)
+  assert.deepEqual([r.git('rev-parse', 'HEAD'), r.read('mine.ts')], [head, 'work in progress\n'])
+})
+
+test('a seed reported done without any edit counts as failed, and its applier runs at the given effort', async (t) => {
+  const { r, args } = setUp(t, { model: 'opus', effort: 'low', seeds: [{ kind: 'constraint', file: 'a/x.ts', symbol: 'x', description: 'x stays odd' }] })
+  const { result, labelled } = await runWorkflow('simplify', args, agents(r, {}, { edit: false }))
+  assert.deepEqual([result.seeds.applied, result.seeds.failed.map((f) => [f.file, f.description])], [[], [['a/x.ts', 'x stays odd']]])
+  assert.equal(labelled(/^apply:seeds/)[0].opts.effort, 'low')
+})
+
 test('a base git does not know fails the launch instead of emptying the scope', async (t) => {
   const { args } = setUp(t, { base: 'a'.repeat(40) })
   const { result } = await runWorkflow('simplify', args, () => { throw new Error('no agent expected') })
@@ -137,4 +181,19 @@ test('standalone, only files with a comment in scope reach Comment Sicko', async
     return agents(r, {})(label, prompt)
   })
   assert.deepEqual(labelled(/^sicko/).map((c) => c.label), ['sicko:b/y.ts@opening'])
+})
+
+test('standalone, the closing comment pass runs only over files where the run left a comment', async (t) => {
+  for (const [text, expected] of [['let simpler = 1\n', []], ['let simpler = 1 // why\n', ['sicko:a/x.ts@closing']]]) {
+    const { r, args } = setUp(t)
+    delete args.skipComments
+    const play = agents(r, { a: [[['a/x.ts']]], b: [[['b/y.ts']]] })
+    const { labelled } = await runWorkflow('simplify', { ...args, noCommentsScript: SCRIPTS.noComments }, (label, prompt) => {
+      if (label.startsWith('sicko')) return { touchedFiles: [], deletions: 0, mustKills: [], skips: [] }
+      const answer = play(label, prompt)
+      if (label.startsWith('apply:a')) r.write('a/x.ts', text)
+      return answer
+    })
+    assert.deepEqual(labelled(/^sicko/).map((c) => c.label), expected)
+  }
 })

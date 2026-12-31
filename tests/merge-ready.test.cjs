@@ -174,7 +174,7 @@ test('what an applier that died half way left in the commit gets a closing revie
 })
 
 test('a stage that failed after the loop converged is listed in failedStages', async (t) => {
-  for (const [dead, expected] of [[/^debt review$/, /debt reviewer died/], [/^commit simplify$/, /left the tree dirty/], [/^scout @closing$/, /scout of the closing review died/], [/^nobody$/, null]]) {
+  for (const [dead, expected] of [[/^debt review$/, /debt reviewer died/], [/^commit simplify$/, /could not be read/], [/^scout @closing$/, /scout of the closing review died/], [/^nobody$/, null]]) {
     const { r, args } = setUp(t)
     const { result } = await runWorkflow('mergeReady', args, agents(r, [[]], {
       debt: { refactors: [{ file: 'b.ts', symbol: 'v', description: 'Twice.' }], decisions: [] },
@@ -189,6 +189,33 @@ test('a stage that failed after the loop converged is listed in failedStages', a
     assert.equal(result.failedStages.length, expected ? 1 : 0, String(dead))
     if (expected) assert.match(result.failedStages[0], expected)
   }
+})
+
+test('a closing finding an agent died on is listed in failedStages', async (t) => {
+  const { r, args } = setUp(t)
+  let closing = false
+  const { result } = await runWorkflow('mergeReady', args, agents(r, [[]], {
+    debt: { refactors: [{ file: 'b.ts', symbol: 'v', description: 'Twice.' }], decisions: [] },
+    extra: (label) => {
+      if (label.startsWith('judge:seeds')) return { verdicts: [{ index: 0, approved: true, reason: '' }] }
+      if (label.startsWith('apply:seeds')) { r.write('b.ts', 'let once = 1\n'); return { applied: [{ index: 0, description: 'Merged.', files: ['b.ts'], kind: 'reshape', where: '' }], createdFiles: [], failed: [] } }
+      if (label === 'commit simplify') { r.commit('simplify'); return { discarded: [], problem: '' } }
+      if (label === 'scout @closing') closing = true
+      if (closing && label === 'find: b.ts') return { findings: [{ title: 'T', file: 'b.ts', line: 1, severity: 'high', description: 'D.', evidence: 'E', suggestedFix: 'F' }] }
+      if (label.startsWith('technical')) return null
+    },
+  }))
+  assert.equal(result.stopReason, 'converged')
+  assert.equal(result.failedStages.length, 1)
+  assert.match(result.failedStages[0], /closing review died/)
+})
+
+test('a triage verdict that names no kind counts as a production change', async (t) => {
+  const { r, args } = setUp(t)
+  const { result } = await runWorkflow('mergeReady', args, agents(r, [[{ file: 'a.ts', severity: 'medium' }], []], {
+    extra: (label, prompt) => (label.startsWith('triage') ? { verdicts: [...prompt.matchAll(/Finding #(\d+)/g)].map((m) => ({ id: Number(m[1]), kinds: [], reason: '' })) } : undefined),
+  }))
+  assert.ok(result.rounds.length > 1)
 })
 
 test('what simplify failed at without dying is listed in failedStages too', async (t) => {

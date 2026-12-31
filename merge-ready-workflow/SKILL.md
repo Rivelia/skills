@@ -9,7 +9,7 @@ One Workflow, [merge-ready.mjs](merge-ready.mjs), does all of it and commits eve
 
 ## Steps
 
-1. **Resolve the arguments**: a scope, then an optional model name. When one is missing or makes no sense, ask the user and stop. The scope is a name below, or a commit-ish where the work starts (the `since` scope). The model runs the scout, the implementers and appliers and the comment passes' fix stage, which otherwise run on Opus.
+1. **Resolve the arguments**: a scope, then an optional model name. Without a scope, or when an argument makes no sense, ask the user and stop. The scope is a name below, or a commit-ish where the work starts (the `since` scope). The model runs the scout, the implementers and appliers and the comment passes' fix stage, which otherwise run on Opus.
 
    `base` is the commit bounding the diff:
    - `uncommitted`: `git rev-parse HEAD`.

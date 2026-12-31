@@ -9,7 +9,7 @@ One Workflow, [review.mjs](review.mjs), runs a finder per dimension, skeptics on
 
 ## Steps
 
-1. **Resolve the arguments**: a scope, then an optional model name for the implementers, which otherwise run on the session's. When one is missing or makes no sense, ask the user and stop. The scope is a name below, or a commit-ish where the work starts (the `since` scope).
+1. **Resolve the arguments**: a scope, then an optional model name for the implementers, which otherwise run on the session's. Without a scope, or when an argument makes no sense, ask the user and stop. The scope is a name below, or a commit-ish where the work starts (the `since` scope).
 
    `base` is the commit bounding the diff:
    - `uncommitted`: `git rev-parse HEAD`.
