@@ -87,6 +87,32 @@ test('seeds are judged, applied and committed', async (t) => {
   assert.deepEqual(result.touchedFiles, ['a/x.ts'])
 })
 
+test('an edit no applier accounted for is committed under its name, even when the retry finds nothing', async (t) => {
+  const { r, args } = setUp(t)
+  const play = agents(r, { a: [[['a/x.ts']]] })
+  const { result } = await runWorkflow('simplify', args, (label, prompt) => {
+    if (!label.startsWith('apply')) return play(label, prompt)
+    r.write('a/x.ts', 'let half = 1\n')
+    r.write('b/y.ts', 'let half = 2\n')
+    return null
+  })
+  assert.deepEqual([result.stopReason, result.changesApplied], ['converged', 0])
+  assert.deepEqual([result.commit.files, result.touchedFiles, result.unaccountedFiles], Array(3).fill(['a/x.ts', 'b/y.ts']))
+  assert.ok(result.reportLines.some((l) => l.prominent && l.text.includes('`b/y.ts`')))
+})
+
+test('an applier that reports changes it never made neither loops nor counts', async (t) => {
+  const { r, args } = setUp(t)
+  const { result } = await runWorkflow('simplify', args, agents(r, { a: Array.from({ length: 200 }, () => [['a/x.ts']]) }, { edit: false }))
+  assert.deepEqual([result.stopReason, result.iterations, result.changesApplied, result.commit.committed], ['converged', 1, 0, false])
+})
+
+test('a base git does not know fails the launch instead of emptying the scope', async (t) => {
+  const { args } = setUp(t, { base: 'a'.repeat(40) })
+  const { result } = await runWorkflow('simplify', args, () => { throw new Error('no agent expected') })
+  assert.equal(result.skipped, 'prepare-failed')
+})
+
 test('a seed applied across batches gets the sweep over what it changed', async (t) => {
   const { r, args } = setUp(t, { seeds: [{ kind: 'debt', file: 'a/x.ts', symbol: 'x', description: 'Share it.' }] })
   const play = agents(r, {})

@@ -66,7 +66,7 @@ const GIT = 'git -c core.quotePath=false'
 const REPO = `Repository: ${ROOT}. Report paths relative to it; some may hold brackets, so pass \`--literal-pathspecs\` to git.`
 const LIST_TRACKED_CMD = SCOPE === 'codebase' ? `${GIT} ls-files` : `${GIT} diff --name-only ${BASE}`
 const LIST_UNTRACKED_CMD = `${GIT} ls-files -o --exclude-standard`
-const LIST_FILES_CMD = `{ ${LIST_TRACKED_CMD}; ${LIST_UNTRACKED_CMD}; } | sort -u | grep -v${EXCLUDE_FLAGS}E '${EXCLUDE}' | while IFS= read -r f; do [ -f "$f" ] && echo "$f"; done || :`
+const LIST_FILES_CMD = `${BASE ? `git cat-file -e '${BASE}^{commit}' && ` : ''}{ { ${LIST_TRACKED_CMD}; ${LIST_UNTRACKED_CMD}; } | sort -u | grep -v${EXCLUDE_FLAGS}E '${EXCLUDE}' | while IFS= read -r f; do [ -f "$f" ] && echo "$f"; done || :; }`
 const HASH_CMD = SCOPE === 'codebase'
   ? '{ git ls-files -z; git ls-files -o --exclude-standard -z; } | sort -zu | xargs -0 -r sha256sum -- | sha256sum'
   : `{ git diff ${BASE}...HEAD; git diff HEAD; git status --porcelain -z; git ls-files -o --exclude-standard -z | sort -z | xargs -0 -r sha256sum --; } | sha256sum`
@@ -423,19 +423,6 @@ function fileListBlock(files) {
   return files.map(f => `- ${f}`).join('\n')
 }
 
-let discoveryFailed = false
-
-async function discoverUntracked() {
-  const listed = await shLines(`${LIST_UNTRACKED_CMD} | grep -v${EXCLUDE_FLAGS}E '${EXCLUDE}' || :`, 'discover untracked', 'Verify')
-  if (!listed) {
-    discoveryFailed = true
-    log('the untracked files could not be listed; undeclared new files, if any, will not have their comments stripped')
-    return []
-  }
-  const before = new Set([...untrackedAtLaunch, ...known])
-  return listed.filter(f => !before.has(f))
-}
-
 async function runChild(scriptPath, childArgs, what) {
   try {
     const result = await workflow({ scriptPath }, childArgs)
@@ -480,7 +467,7 @@ let treeEdited = false
 let roundApplierDispatched = false
 let lastTreeHash = startHash
 const filesCreatedDuringRun = []
-const dispatchedTargets = new Set()
+const deadApplierFiles = new Set()
 let proposedTotal = 0
 let approvedTotal = 0
 
@@ -688,10 +675,12 @@ if (seeds.length) {
       seedsApproved += approved.length
       treeEdited = true
       seedDispatched = true
-      for (const seed of approved) dispatchedTargets.add(seed.file)
       return applySerially(() => run(seedApplyPrompt(approved), { label: `apply:seeds ${prev.name}`, phase: 'Seeds', schema: SEED_APPLY_SCHEMA, ...seedApplyOpts })).then((r) => {
         if (!r) {
-          for (const seed of approved) seedFailed.push({ ...seed, reason: 'the applier died', partial: true })
+          for (const seed of approved) {
+            seedFailed.push({ ...seed, reason: 'the applier died' })
+            deadApplierFiles.add(seed.file)
+          }
           return
         }
         for (const a of r.applied) {
@@ -705,7 +694,7 @@ if (seeds.length) {
         }
         const reported = new Set([...r.applied, ...r.failed].map(x => x.index))
         for (const seed of approved) {
-          if (!reported.has(seed.index)) seedFailed.push({ ...seed, reason: 'the applier did not report it', partial: true })
+          if (!reported.has(seed.index)) seedFailed.push({ ...seed, reason: 'the applier did not report it' })
         }
         const created = (r.createdFiles ?? []).filter(f => !known.has(f))
         for (const f of created.filter(f => !EXCLUDE_RE.test(f))) {
@@ -733,7 +722,7 @@ if (seeds.length) {
 const changedSinceSweep = new Set(seedChanges.flatMap(c => c.files).filter(f => known.has(f)))
 let sweepBatches = []
 
-// Every changed file was read again by its own batch, so only changes that span
+// Every change reported was read again by its own batch, so only changes that span
 // several batches leave something no finder has seen together.
 function nextSweep() {
   const retrying = sweepBatches.filter(b => b.status === 'retrying')
@@ -825,19 +814,22 @@ while (true) {
       roundDispatched = true
       batch.progress = 'edited'
       const approvedFiles = approved.flatMap(f => f.files ?? [])
-      for (const file of approvedFiles) dispatchedTargets.add(file)
       return applyExclusively(approvedFiles, () => run(applyPrompt(approved), {
         label: `apply:${batch.name}@${iterations}`,
         phase: 'Apply',
         schema: APPLY_SCHEMA,
         ...applyOpts,
-      })).then(r => ({ status: 'applied', proposed: prev.findings.length, approved: approved.length, rejected, report: r }))
+      })).then(r => {
+        if (!r) for (const f of approvedFiles) deadApplierFiles.add(f)
+        return { status: 'applied', proposed: prev.findings.length, approved: approved.length, rejected, report: r }
+      })
     },
   )
 
   const newFiles = []
   const revived = new Set()
   let roundApplied = 0
+  const changesBefore = allChanges.length
   for (let i = 0; i < targets.length; i++) {
     const batch = targets[i]
     const r = results[i]
@@ -907,9 +899,11 @@ while (true) {
     log(`round ${iterations}: the tree could not be hashed, so convergence cannot be confirmed; stopping and reporting the work done so far`)
     break
   }
+  if (treeHash === lastTreeHash) allChanges.length = changesBefore
   lastTreeHash = treeHash
   if (globalSeen.has(treeHash)) {
     log(`round ${iterations}: no new tree state`)
+    for (const b of batches) if (b.status === 'active') b.status = 'settled'
   } else {
     globalSeen.add(treeHash)
     log(`round ${iterations}: tree changed (${roundApplied} changes applied)`)
@@ -918,19 +912,8 @@ while (true) {
   }
 }
 
-function touchedFiles() {
-  const reportedEdits = [...allChanges, ...seedChanges].flatMap(c => c.files ?? [])
-  const dispatchedInScope = [...dispatchedTargets].filter(f => known.has(f))
-  return [...new Set([...reportedEdits, ...dispatchedInScope, ...filesCreatedDuringRun])]
-}
-
 const openingFiles = openingComments?.commit?.committed ? openingComments.commit.files : []
 const treeMoved = globalSeen.size > 1 || openingFiles.length > 0 || (treeEdited && stopReason === 'hash-unavailable')
-let undeclaredFiles = []
-if (treeMoved) {
-  undeclaredFiles = await discoverUntracked()
-  if (undeclaredFiles.length) log(`${undeclaredFiles.length} file(s) appeared during the run without being declared: ${undeclaredFiles.join(', ')}`)
-}
 
 let simplifyVerification = input.checkCmd ? 'no-changes' : 'not-configured'
 let preexistingFailures = []
@@ -965,11 +948,10 @@ const commitSummary = [
 const { commit, head: committedHead } = await commitTree(commitPrompt(commitSummary), 'commit simplify')
 let head = committedHead
 log(commit.committed ? `simplify committed as ${commit.commitSha} (${commit.files.length} file(s))` : `simplify committed nothing: ${commit.reason}`)
-const isDiscarded = (f) => commit.discarded.some(d => f === d || f.startsWith(d.replace(/\/*$/, '/')))
-undeclaredFiles = undeclaredFiles.filter(f => !isDiscarded(f))
-filesCreatedDuringRun.push(...undeclaredFiles)
+const accountedFiles = new Set([...[...allChanges, ...seedChanges].flatMap(c => c.files ?? []), ...filesCreatedDuringRun])
+const unaccountedFiles = commit.files.filter(f => deadApplierFiles.has(f) || !accountedFiles.has(f))
 
-const sourceTouched = touchedFiles().filter(f => !EXCLUDE_RE.test(f))
+const sourceTouched = commit.files.filter(f => !EXCLUDE_RE.test(f))
 const commentFiles = sourceTouched.filter(f => PRUNE_EXTS.some((e) => f.endsWith(e)))
 let closingComments = null
 let closingSkipped = null
@@ -1022,9 +1004,8 @@ unsettled('simplify', stopReason, edited)
 if (!input.skipComments && closingSkipped && commentFiles.length) say(`The closing comment pass did not run: ${closingSkipped}, so the comments the appliers wrote are still in the tree.`)
 if (closingError) say(`The closing comment pass failed (${closingError}), so the comments the appliers wrote may still be in the tree.`)
 if (closingComments?.commit && !closingComments.commit.clean) say(`The closing comment pass left its deletions uncommitted in the working tree: ${closingComments.commit.reason}.`, true)
-const partialSeeds = seedFailed.filter(s => s.partial).length
-if (seedFailed.length > partialSeeds) say(`${seedFailed.length - partialSeeds} seed(s) were not applied, because their judge died or the applier could not; they are listed under \`seeds.failed\`.`)
-if (partialSeeds) say(`The applier of ${partialSeeds} seed(s) died or did not account for them, so part of their edits may be in the code; they are marked \`partial\` under \`seeds.failed\`.`, true)
+if (seedFailed.length) say(`${seedFailed.length} seed(s) were not applied, or only in part, because their judge or applier died or the applier skipped them; they are listed under \`seeds.failed\`.`)
+if (unaccountedFiles.length) say(`The commit changes these files beyond what any applier reported (one died, one reported too little, or the check's fix-up edited them), so read their diff: ${paths(unaccountedFiles)}.`, true)
 if (!commit.clean) say(`Some of the run's changes may sit uncommitted in the working tree: ${commit.reason}.`, true)
 if (unanalyzedFiles.length) {
   say(`These files were never analysed because their batch's agents kept dying or were skipped${stopReason.startsWith('all-batches-abandoned') ? '' : ', so the rest of the scope could still converge'}: ${paths(unanalyzedFiles)}.`)
@@ -1032,8 +1013,6 @@ if (unanalyzedFiles.length) {
 if (abandonedAfterProgress.length) {
   say(`These files' batch was dropped after repeated agent deaths, so the loop never confirmed they had settled and the scope as a whole cannot be said to have converged: ${paths(abandonedAfterProgress)}.`)
 }
-if (discoveryFailed) say('The workflow could not list the files created during the run, so any an apply agent created without reporting were neither verified nor had their comments stripped.')
-else if (undeclaredFiles.length) say(`An apply agent created these files without reporting them, so they were never simplified: ${paths(undeclaredFiles)}.`)
 if (unverified) {
   say(`The project was never verified: run the check command manually; an empty list of check failures proves nothing.`, true)
   if (editedSinceStart) say('The project was edited without verification.', true)
@@ -1073,18 +1052,20 @@ return {
   changesApplied: allChanges.length,
   rejectedTotal: allRejected.length,
   rejectedFindings: allRejected.slice(0, REJECTED_SHOWN).map(({ description, files, reason }) => ({ description: firstSentence(description), files, reason })),
+  verification: simplifyVerification,
   unresolvedCheckFailures: outstandingFailures,
   seeds: {
     proposed: seeds.length,
     approved: seedsApproved,
     applied: seedChanges,
     rejected: seedRejected.map(({ kind, file, symbol, description, reason }) => ({ kind, file, symbol, description, reason })),
-    failed: seedFailed.map(({ kind, file, symbol, description, reason, partial = false }) => ({ kind, file, symbol, description, reason, partial })),
+    failed: seedFailed.map(({ kind, file, symbol, description, reason }) => ({ kind, file, symbol, description, reason })),
   },
   comments: { opening: openingComments, closing: closingComments },
   commit,
   head,
   touchedFiles: sourceTouched,
+  unaccountedFiles,
   reportLines,
   summary,
 }

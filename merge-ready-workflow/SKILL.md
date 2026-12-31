@@ -32,7 +32,7 @@ One Workflow, [merge-ready.mjs](merge-ready.mjs), does all of it and commits eve
    - `pruneExts`: the repo's source extensions that carry comments, e.g. `[".ts", ".svelte"]`, whatever the diff holds.
    - `excludePattern`, only when the default lets build output, generated or vendored code of this repo through: an extended regex, with no single quote or POSIX class, that replaces `DEFAULT_EXCLUDE` in `simplify.mjs`, so start from it.
 
-   Omit what you cannot find or trust.
+   `context` and `pruneExts` are required; omit anything else you cannot find or trust.
 
 5. **Launch** with real JSON arrays, never a file list:
 

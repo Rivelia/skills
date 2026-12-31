@@ -143,7 +143,7 @@ test('a redesign without cost lands, and one the check rejects is undone', async
 })
 
 test('debt refactors and flags over the fixes reach simplify as seeds, and the refactors get a closing review', async (t) => {
-  const { r, args } = setUp(t)
+  const { r, args, loopStart } = setUp(t)
   const { result, labelled } = await runWorkflow('mergeReady', args, agents(r, [[]], {
     debt: { refactors: [{ file: 'b.ts', symbol: 'v', description: 'Twice.' }], decisions: [] },
     extra: (label, prompt) => {
@@ -155,6 +155,7 @@ test('debt refactors and flags over the fixes reach simplify as seeds, and the r
   assert.equal(result.simplify.result.seeds.applied.length, 1)
   assert.deepEqual(result.closingReview.files, ['b.ts'])
   assert.equal(result.closingReview.ran, true)
+  assert.ok(labelled(/^scout @closing/)[0].prompt.includes(loopStart), 'the closing review starts where simplify did')
   assert.deepEqual(labelled(/^sicko/).map((c) => c.label), ['sicko:b.ts@after simplify'])
   assert.deepEqual(result.possiblyDirty, [])
 })
@@ -170,7 +171,6 @@ test('what an applier that died half way left in the commit gets a closing revie
     },
   }))
   assert.deepEqual(result.closingReview.files, ['c.ts'])
-  assert.ok(result.simplify.result.reportLines.some((l) => l.prominent && /may be in the code/.test(l.text)))
 })
 
 test('a stage that failed after the loop converged is listed in failedStages', async (t) => {
@@ -189,6 +189,32 @@ test('a stage that failed after the loop converged is listed in failedStages', a
     assert.equal(result.failedStages.length, expected ? 1 : 0, String(dead))
     if (expected) assert.match(result.failedStages[0], expected)
   }
+})
+
+test('what simplify failed at without dying is listed in failedStages too', async (t) => {
+  const { r, args } = setUp(t, { checkCmd: '! grep -rq simpler .' })
+  const abandoned = await runWorkflow('mergeReady', args, agents(r, [[]], { extra: (label) => (label.startsWith('find:') && !label.startsWith('find: ') ? null : undefined) }))
+  assert.deepEqual(abandoned.result.failedStages, ['simplify ended on all-batches-abandoned'])
+  const proposal = { group: 'Code simplifications', files: ['a.ts'], description: 'Simplify it.' }
+  let proposed = false
+  const unverified = await runWorkflow('mergeReady', args, agents(r, [[]], {
+    extra: (label) => {
+      if (/^find:\S/.test(label)) { const first = !proposed; proposed = true; return { findings: first ? [proposal] : [] } }
+      if (label.startsWith('judge:')) return { verdicts: [{ index: 0, approved: true, reason: '' }] }
+      if (label.startsWith('apply:')) { r.write('a.ts', 'let simpler = 1\n'); return { applied: [proposal], createdFiles: [], failed: [] } }
+      if (label === 'fix:simplify') return null
+      if (label === 'commit simplify') { r.commit('simplify'); return { discarded: [], problem: '' } }
+    },
+  }))
+  assert.deepEqual(unverified.result.failedStages, ['nothing verified simplify (fixup-died)'])
+})
+
+test('simplify keeps its own default exclusions under merge-ready', async (t) => {
+  const { r, args } = setUp(t)
+  r.write('README.MD', 'text\n')
+  r.commit('docs')
+  const { labelled } = await runWorkflow('mergeReady', args, agents(r, [[]]))
+  assert.ok(labelled(/^find:\S/).every((c) => !c.prompt.includes('README.MD')))
 })
 
 for (const [name, cut] of [['a part', (lines) => lines.filter((_, i) => i !== 2)], ['its end', (lines) => lines.slice(0, 3)]]) {

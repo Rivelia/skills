@@ -987,6 +987,7 @@ let afterSimplifyComments = null
 let closingReview = { ran: false, skipped: null, error: null, files: [], review: null }
 let finalComments = null
 let closingSkipped = null
+let preSimplify = null
 
 if (stopReason !== 'converged') {
   simplify = { ran: false, skipped: `review-loop-${stopReason}`, error: null, result: null }
@@ -1004,11 +1005,12 @@ if (stopReason !== 'converged') {
     simplify = { ran: false, skipped: 'comments-failed', error: `the seeds comment pass failed: ${spFailure}`, result: null }
     log(`simplify skipped: ${simplify.error}`)
   } else {
-    if (sp.result?.head) passBase = sp.result.head
+    preSimplify = /^[0-9a-f]{40,64}$/m.exec((await sh('git rev-parse HEAD', 'read HEAD', 'Simplify'))?.out || '')?.[0] || sp.result?.head || passBase
     phase('Simplify')
-    const simplifyArgs = { scope: SCOPE, root: ROOT, pruneExts: input.pruneExts, excludePattern: EXCLUDE_PATTERN, skipComments: true, seeds: [...(sp.result ? sp.result.seeds : []), ...debt.refactors.map((r) => ({ kind: 'debt', ...r }))] }
+    const simplifyArgs = { scope: SCOPE, root: ROOT, pruneExts: input.pruneExts, skipComments: true, seeds: [...(sp.result ? sp.result.seeds : []), ...debt.refactors.map((r) => ({ kind: 'debt', ...r }))] }
     if (BASE) simplifyArgs.base = BASE
     if (CHECK_CMD) simplifyArgs.checkCmd = CHECK_CMD
+    if (input.excludePattern) simplifyArgs.excludePattern = EXCLUDE_PATTERN
     simplifyArgs.applyModel = MODEL
     const { result, error } = await runChild(input.simplifyScript, simplifyArgs, 'simplify workflow')
     if (!result) {
@@ -1023,7 +1025,6 @@ if (stopReason !== 'converged') {
   }
 }
 
-const preSimplify = passBase
 if (simplify.ran && !simplify.result.commit?.clean) {
   closingSkipped = `simplify's commit left the tree dirty (${simplify.result.commit?.reason})`
 } else if (simplify.ran) {
@@ -1035,10 +1036,9 @@ if (simplify.ran && !simplify.result.commit?.clean) {
     closingSkipped = `the comment pass after simplify failed: ${apFailure}`
   } else {
     const afterHead = ap.result?.head || simplify.result.head || preSimplify
-    const seedsDone = simplify.result.seeds || { applied: [], failed: [] }
     const reshapeFiles = [...new Set([
-      ...seedsDone.applied.flatMap((c) => c.files || []),
-      ...(seedsDone.failed.some((s) => s.partial) ? simplify.result.commit.files : []),
+      ...(simplify.result.seeds?.applied || []).flatMap((c) => c.files || []),
+      ...(simplify.result.unaccountedFiles || []),
       ...(ap.result?.fixFiles || []),
     ])].sort()
     if (!reshapeFiles.length) {
@@ -1088,12 +1088,27 @@ if (!closingReview.ran && !closingReview.skipped) {
   closingReview.skipped = closingSkipped || `simplify did not run (${simplify.skipped})`
 }
 
+// What a child that returned a result still failed at.
+function childFailures(what, r) {
+  return r ? [
+    r.stopReason && r.stopReason !== 'converged' && `${what} ended on ${r.stopReason}`,
+    ['fixup-died', 'unverified'].includes(r.verification) && `nothing verified ${what} (${r.verification})`,
+    (r.checkFailures || r.unresolvedCheckFailures || []).length && `the check still fails after ${what}`,
+    [...(r.deadBatches || []), ...(r.revertedBatches || [])].some((b) => !b.reverted) && `${what} left the edits of a failed batch in place`,
+  ] : []
+}
+
 const failedStages = [
+  ...childFailures('the opening comment pass', openingComments),
+  ...childFailures('the seeds comment pass', seedsComments),
   debtReview.error,
   simplify.error,
+  ...childFailures('simplify', simplify.result),
+  ...childFailures('the comment pass after simplify', afterSimplifyComments),
   closingSkipped,
   closingReview.error,
   closingReview.review?.finderFailures?.length && `finder(s) ${closingReview.review.finderFailures.join(', ')} of the closing review failed`,
+  ...childFailures('the final comment pass', finalComments),
 ].filter(Boolean)
 
 log(`done: ${rounds.length} review round(s), stop reason ${stopReason}, ${allFixes.length} fix(es) in the loop, simplify ${simplify.ran ? 'ran' : `skipped (${simplify.skipped})`}, closing review ${closingReview.ran ? 'ran' : `skipped (${closingReview.skipped})`}`)
