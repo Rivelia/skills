@@ -87,19 +87,23 @@ test('seeds are judged, applied and committed', async (t) => {
   assert.deepEqual(result.touchedFiles, ['a/x.ts'])
 })
 
-test('an edit no applier accounted for is committed under its name, even when the retry finds nothing', async (t) => {
-  const { r, args } = setUp(t)
-  const play = agents(r, { a: [[['a/x.ts']]] })
-  const { result } = await runWorkflow('simplify', args, (label, prompt) => {
-    if (!label.startsWith('apply')) return play(label, prompt)
-    r.write('a/x.ts', 'let half = 1\n')
-    r.write('b/y.ts', 'let half = 2\n')
-    return null
+for (const commits of [false, true]) {
+  test(`an edit no applier accounted for is committed under its name, even when the retry finds nothing (${commits ? 'committed by the applier' : 'left in the tree'})`, async (t) => {
+    const { r, args } = setUp(t)
+    const play = agents(r, { a: [[['a/x.ts']]] })
+    const { result } = await runWorkflow('simplify', args, (label, prompt) => {
+      if (!label.startsWith('apply')) return play(label, prompt)
+      r.write('a/x.ts', 'let half = 1\n')
+      r.write('b/y.ts', 'let half = 2\n')
+      if (commits) r.commit('mine')
+      return null
+    })
+    assert.deepEqual([result.stopReason, result.changesApplied], ['converged', 0])
+    assert.deepEqual([result.commit.committed, result.commit.clean, result.commit.commitSha], [true, true, r.git('rev-parse', 'HEAD')])
+    assert.deepEqual([result.commit.files, result.touchedFiles, result.unaccountedFiles], Array(3).fill(['a/x.ts', 'b/y.ts']))
+    assert.ok(result.reportLines.some((l) => l.prominent && l.text.includes('`b/y.ts`')))
   })
-  assert.deepEqual([result.stopReason, result.changesApplied], ['converged', 0])
-  assert.deepEqual([result.commit.files, result.touchedFiles, result.unaccountedFiles], Array(3).fill(['a/x.ts', 'b/y.ts']))
-  assert.ok(result.reportLines.some((l) => l.prominent && l.text.includes('`b/y.ts`')))
-})
+}
 
 test('an applier that reports changes it never made neither loops nor counts', async (t) => {
   const { r, args } = setUp(t)

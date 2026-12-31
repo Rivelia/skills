@@ -173,6 +173,82 @@ test('what an applier that died half way left in the commit gets a closing revie
   assert.deepEqual(result.closingReview.files, ['c.ts'])
 })
 
+test('the closing review reads every file the seeds changed, whatever their applier reported', async (t) => {
+  const { r, args } = setUp(t)
+  const seed = (file) => ({ file, symbol: 'v', description: `Rework ${file}.` })
+  const ordinary = { group: 'Code simplifications', files: ['a.ts'], description: 'Simplify it.' }
+  let proposed = false
+  const { result } = await runWorkflow('mergeReady', args, agents(r, [[]], {
+    debt: { refactors: [seed('a.ts'), seed('b.ts'), seed('c.ts')], decisions: [] },
+    extra: (label, prompt) => {
+      if (label.startsWith('judge:')) return { verdicts: [0, 1, 2].map((index) => ({ index, approved: true, reason: '' })) }
+      if (label.startsWith('apply:seeds')) {
+        for (const f of ['a.ts', 'b.ts', 'new.ts']) r.write(f, 'let seeded = 1\n')
+        const applied = (index, file) => ({ index, description: 'Did it.', files: [file], kind: 'reshape', where: '' })
+        return { applied: [applied(1, 'b.ts'), applied(2, 'c.ts')], createdFiles: ['new.ts'], failed: [{ index: 0, reason: 'Unsafe.' }] }
+      }
+      if (/^find:\S/.test(label)) { const first = !proposed; proposed = true; return { findings: first ? [ordinary] : [] } }
+      if (label.startsWith('apply:')) { r.write('a.ts', 'let simpler = 1\n'); return { applied: [ordinary], createdFiles: [], failed: [] } }
+      if (label === 'commit simplify') { r.commit('simplify'); return { discarded: [], problem: '' } }
+    },
+  }))
+  const { seeds } = result.simplify.result
+  assert.deepEqual([seeds.applied.map((s) => s.file), seeds.failed.map((s) => s.file).sort()], [['b.ts'], ['a.ts', 'c.ts']])
+  assert.deepEqual(result.closingReview.files, ['a.ts', 'b.ts', 'new.ts'])
+})
+
+test('a redesign its implementer committed is still gated and undone, and what the check writes is never committed', async (t) => {
+  for (const strays of [true, false]) {
+    const { r, args } = setUp(t, { checkCmd: 'echo out > "out-$(date +%N).txt"' })
+    const again = [{ file: 'a.ts', severity: 'high' }]
+    const { result } = await runWorkflow('mergeReady', args, agents(r, [again, again, again], {
+      design: { verdict: 'redesign', reason: 'Shared.', design: 'Better.', replaces: [], revalidate: '', cons: [], files: ['a.ts'] },
+      fixText: (n) => `let v = ${n}\nlet w = 1\nlet x = 1\n`,
+      extra: (label) => {
+        if (label.startsWith('redesign skeptic')) return { cons: [] }
+        if (label.startsWith('redesign a.ts')) {
+          assert.equal(r.git('status', '--porcelain'), '')
+          r.write('a.ts', 'redesigned\n')
+          if (strays) r.write('b.ts', 'stray\n')
+          r.commit('mine')
+          return { done: true, reason: '' }
+        }
+        if (label.startsWith('commit redesign')) { r.commit('redesign'); return { problem: '' } }
+      },
+    }))
+    const { auto } = result.designReviews[0]
+    assert.deepEqual([auto.applied, result.stopReason], strays ? [false, 'redesign-suggested'] : [true, 'converged'])
+    assert.equal(r.read('a.ts').includes('redesigned'), !strays)
+    assert.equal(r.read('b.ts'), 'let v = 1\n')
+    assert.ok(!r.git('ls-files').includes('out-'))
+  }
+})
+
+test('a comment scan relayed without one of its rows sends every candidate to Comment Sicko', async (t) => {
+  const { r, args } = setUp(t)
+  for (const f of ['a.ts', 'b.ts']) r.write(f, 'let v = 2 // why\n')
+  args.loopStart = r.commit('comments')
+  const { labelled } = await runWorkflow('mergeReady', args, agents(r, [[]]), { direct: false, relayed: (label, output) => (label.startsWith('scan opening.') ? output.replace(/^1 \d+\n/m, '') : output) })
+  const { prompt } = labelled(/^sicko/)[0]
+  assert.ok(['a.ts', 'b.ts', 'c.ts'].every((f) => prompt.includes(f)))
+})
+
+test('a folder the scout names does not bring back the files set aside', async (t) => {
+  const { r, args } = setUp(t)
+  for (const f of ['d/x.ts', 'd/y.ts']) r.write(f, 'let v = 1\n')
+  args.loopStart = r.commit('folder')
+  let round = 0
+  const { labelled } = await runWorkflow('mergeReady', args, agents(r, [], {
+    design: { verdict: 'local', reason: '', design: '', replaces: [], revalidate: '', cons: [], files: [] },
+    extra: (label) => {
+      if (/^scout @\d/.test(label)) { round++; return { dimensions: [{ key: 'folder', title: 'D', focus: 'D', files: ['d/'], production: true }] } }
+      if (label === 'find: folder') return { findings: round > 3 ? [] : [{ title: 'T', file: 'd/x.ts', line: 1, severity: 'high', description: 'D.', evidence: 'E', suggestedFix: 'F' }] }
+    },
+  }))
+  const scopes = labelled(/^find: folder/).map((c) => [/^- d\/$/m, /^- d\/x\.ts$/m, /^- d\/y\.ts$/m].map((p) => p.test(c.prompt)))
+  assert.deepEqual(scopes.slice(0, 3), [[true, false, false], [true, false, false], [false, true, false]])
+})
+
 test('a stage that failed after the loop converged is listed in failedStages', async (t) => {
   for (const [dead, expected] of [[/^debt review$/, /debt reviewer died/], [/^commit simplify$/, /could not be read/], [/^scout @closing$/, /scout of the closing review died/], [/^nobody$/, null]]) {
     const { r, args } = setUp(t)

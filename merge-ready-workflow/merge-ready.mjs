@@ -486,9 +486,9 @@ async function scanComments(files, base, label, phaseName) {
     const chunk = files.slice(c * SCAN_FILES, (c + 1) * SCAN_FILES)
     const rows = chunk.map((f) => `${Object.keys(COMMENT_SYNTAX).find((k) => COMMENT_SYNTAX[k].test(f)) || 'any'} ${shellQuote(f)}`)
     const ranges = base ? `git --literal-pathspecs diff --no-ext-diff --no-color -U0 ${base} -- "$f" | sed -n 's/^@@ [^+]*+\\([0-9,]*\\) @@.*/@ \\1/p'` : 'echo "@ 1,99999999"'
-    const r = await sh(`scan() {\n  i=$((i + 1)); f=$2\n  [ -f "$f" ] || return 0\n  n=$({ ${ranges}; echo @@; cat -- "$f"; } | awk -v syntax="$1" '${COMMENT_SCAN}')\n  [ -z "$n" ] || echo "$i $n"\n}\n${rows.map((l) => `scan ${l}`).join('\n')}\necho "scanned $i"`, `${label}${c ? ` ${c + 1}` : ''}`, phaseName)
-    if (!r || !r.out.endsWith(`scanned ${chunk.length}`)) return null
-    return [...r.out.matchAll(/^(\d+) (\d+)$/gm)].map((m) => [chunk[m[1] - 1], Number(m[2])])
+    const r = await sh(`scan() {\n  i=$((i + 1)); f=$2\n  [ -f "$f" ] || return 0\n  n=$({ ${ranges}; echo @@; cat -- "$f"; } | awk -v syntax="$1" '${COMMENT_SCAN}')\n  [ -z "$n" ] || { m=$((m + 1)); echo "$i $n"; }\n}\n${rows.map((l) => `scan ${l}`).join('\n')}\necho "scanned $i $((m + 0))"`, `${label}${c ? ` ${c + 1}` : ''}`, phaseName)
+    const found = [...(r?.out || '').matchAll(/^(\d+) (\d+)$/gm)].map((m) => [chunk[m[1] - 1], Number(m[2])])
+    return r?.out.endsWith(`scanned ${chunk.length} ${found.length}`) ? found : null
   }))
   return scans.every(Boolean) ? Object.fromEntries(scans.flat()) : null
 }
@@ -610,10 +610,10 @@ function commentFailure(pass) {
 
 let passBase = BASE
 
-async function scoutRound(round, inScope) {
+async function scoutRound(round, inScope, expandDirs) {
   const scout = await run(scoutPrompt(inScope, { base: BASE, context: CONTEXT, intent: intentText() }), { label: `scout @${round}`, phase: 'Scout', schema: DIMENSIONS_SCHEMA, ...SCOUT_OPTS })
   if (!scout) return { stop: 'agent-failed', detail: `the scout of round ${round} died` }
-  return { stop: null, ...normalizeDimensions(scout.dimensions, inScope) }
+  return { stop: null, ...normalizeDimensions(scout.dimensions, inScope, { expandDirs }) }
 }
 
 const loopBase = LOOP_START || launch?.head
@@ -759,27 +759,29 @@ async function autoRedesign(round, proposal) {
   if (!skeptic) return { applied: false, why: 'the skeptic died' }
   if (skeptic.cons.length) return { applied: false, why: `the skeptic found costs: ${skeptic.cons.join('; ')}` }
   if (!baseline?.passed) return { applied: false, why: baseline ? 'the check already fails without it' : 'the check before the redesign could not run' }
+  const start = (await sh('git reset -q --hard HEAD && git clean -fdq && git rev-parse HEAD', `HEAD before redesign @${round}`, 'Design'))?.out.trim()
+  if (!/^[0-9a-f]{40,64}$/.test(start || '')) return { applied: false, why: 'the tree could not be read before it' }
 
   const impl = await run(redesignPrompt(proposal), { label: `redesign ${proposal.file} @${round}`, phase: 'Design', ...REDESIGN_OPTS, schema: REDESIGN_SCHEMA })
-  const diff = await shLines(`${GIT} diff --no-renames --numstat HEAD\n${GIT} ls-files -o --exclude-standard | while IFS= read -r f; do echo "new $(($(wc -l < "$f"))) $f"; done`, `redesign diff @${round}`, 'Design')
+  const diff = await shLines(`${GIT} diff --no-renames --numstat ${start}\n${GIT} ls-files -o --exclude-standard | while IFS= read -r f; do echo "new $(($(wc -l < "$f"))) $f"; done`, `redesign diff @${round}`, 'Design')
   const changes = diff && parseRedesignDiff(diff)
   let why = !impl ? 'the implementer died' : !impl.done ? `the implementer gave up: ${impl.reason}` : !changes ? 'its diff could not be read' : redesignGate(proposal, changes)
   if (!why) {
-    const after = await runCheck(CHECK_CMD, `check after redesign @${round}`, 'Design')
+    const after = await runCheck(`git add -A\n${CHECK_CMD}`, `check after redesign @${round}`, 'Design')
     why = after?.passed ? null : after ? `the check fails with it: ${after.output.slice(-500)}` : 'the check after the redesign could not run'
   }
 
   const paths = (changes || []).map((c) => c.path)
   const isClean = async (label) => (await sh('[ -z "$(git status --porcelain)" ]', label, 'Design'))?.code === 0
   if (why) {
-    await sh('git reset -q --hard HEAD && git clean -fdq', `restore after redesign @${round}`, 'Design')
+    await sh(`git reset -q --hard ${start} && git clean -fdq`, `restore after redesign @${round}`, 'Design')
     const restored = await isClean(`tree after redesign @${round}`)
     return { applied: false, why, dirty: restored ? [] : paths.length ? paths : ['(redesign restore failed: run git status)'] }
   }
-  const before = (await sh('git rev-parse HEAD', `HEAD before redesign @${round}`, 'Design'))?.out.trim()
+  await sh('git checkout -q -- . && git clean -fdq', `drop check outputs @${round}`, 'Design')
   await run(redesignCommitPrompt(proposal), { label: `commit redesign @${round}`, phase: 'Design', schema: COMMIT_SCHEMA, ...COMMIT_OPTS })
   const sha = (await sh('git rev-parse HEAD', `HEAD after redesign @${round}`, 'Design'))?.out.trim()
-  if (!sha || sha === before || !(await isClean(`tree after redesign @${round}`))) return { applied: false, why: 'its commit agent did not commit it cleanly', dirty: paths }
+  if (!sha || sha === start || !(await isClean(`tree after redesign @${round}`))) return { applied: false, why: 'its commit agent did not commit it cleanly', dirty: paths }
   return { applied: true, commitSha: sha, files: paths, netLines: netLines(changes) }
 }
 
@@ -831,7 +833,7 @@ for (let round = 1; launch && !stopReason && round <= MAX_ROUNDS; round++) {
   const scouted = confirmation
     ? { stop: null, dimensions: [confirmationDimension(inScope)], missing: [] }
     : fullScope.length
-      ? await scoutRound(round, inScope)
+      ? await scoutRound(round, inScope, setAside > 0)
       : { stop: 'scope-empty', detail: `round ${round} found nothing in scope` }
   if (scouted.stop) {
     rounds.push({ round, review: null, triage: null, decision: null, error: scouted.detail })
@@ -1037,7 +1039,7 @@ if (simplify.ran && !simplify.result.commit?.clean) {
   } else {
     const afterHead = ap.result?.head || simplify.result.head || preSimplify
     const reshapeFiles = [...new Set([
-      ...(simplify.result.seeds?.applied || []).flatMap((c) => c.files || []),
+      ...(simplify.result.seeds?.files || []),
       ...(simplify.result.unaccountedFiles || []),
       ...(ap.result?.fixFiles || []),
     ])].sort()

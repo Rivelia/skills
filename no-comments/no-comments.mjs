@@ -170,7 +170,7 @@ function scopeBlock(files, failure) {
   const guards = MODE === 'full'
     ? ''
     : ' Nothing in this pass reshapes code or runs checks, so a suppression whose rule protects correctness or safety stays in place, restored if it was deleted, its symbol marked `MUST KILL`.'
-  return `${bound}${guards} Other agents edit other files at the same time: touch only these.
+  return `${bound}${guards} Other agents edit other files at the same time: touch only these. ${NO_COMMIT}
 
 Files:
 ${files.map((f) => `- ${f}`).join('\n')}${failure ? `\n\nAn earlier pass over these files was rejected and reverted: ${failure}` : ''}`
@@ -343,25 +343,28 @@ async function runCheck(command, label, phaseName) {
   return r && { passed: r.code === 0, output: r.out }
 }
 
-async function readTree(label) {
-  const r = await sh(`echo "head $(git rev-parse HEAD)"\ngit -c core.quotePath=false status --porcelain --untracked-files=all | head -n 100 | sed 's/^/dirty /'`, label, 'Commit')
+async function readTree(label, phaseName = 'Commit') {
+  const r = await sh(`echo "head $(git rev-parse HEAD)"\ngit -c core.quotePath=false status --porcelain --untracked-files=all | head -n 100 | sed 's/^/dirty /'`, label, phaseName)
   const after = (word) => r.out.split('\n').filter((l) => l.startsWith(`${word} `)).map((l) => l.slice(word.length + 1))
   const head = r && after('head')[0]
   return /^[0-9a-f]{40,64}$/.test(head || '') ? { head, dirty: after('dirty').map((l) => l.slice(3)) } : null
 }
 
-async function commitTree(prompt, label) {
+// Commits what the tree holds. The result covers every commit since `since`, as an
+// agent may have committed its own work.
+async function commitTree(prompt, label, since) {
   const nothing = { committed: false, commitSha: null, files: [], discarded: [], reason: 'nothing changed', clean: true }
   const before = await readTree(`${label} tree`)
   if (!before) return { commit: { ...nothing, reason: 'the tree could not be read, so nothing was committed', clean: false }, head: null }
-  if (!before.dirty.length) return { commit: nothing, head: before.head }
-  const r = await run(prompt, { label, phase: 'Commit', schema: COMMIT_SCHEMA, ...COMMIT_OPTS })
-  const after = await readTree(`${label} result`)
-  const committed = after && after.head !== before.head
-  const files = committed ? await shLines(`git -c core.quotePath=false diff --name-only --no-renames ${before.head} HEAD`, `${label} files`, 'Commit') : []
+  const start = since || before.head
+  const hasEdits = before.dirty.length > 0
+  const r = hasEdits ? await run(prompt, { label, phase: 'Commit', schema: COMMIT_SCHEMA, ...COMMIT_OPTS }) : null
+  const after = hasEdits ? await readTree(`${label} result`) : before
+  const committed = after && after.head !== start
+  const files = committed ? await shLines(`git -c core.quotePath=false diff --name-only --no-renames ${start} HEAD`, `${label} files`, 'Commit') : []
   if (!after || !files) return { commit: { ...nothing, reason: 'what the commit holds could not be read', clean: false }, head: null }
   const clean = !after.dirty.length
-  const reason = committed && clean ? null : !r ? 'the commit agent died' : r.problem || (clean ? 'only check outputs were left' : `left uncommitted: ${after.dirty.join(', ')}`)
+  const reason = committed && clean ? null : !hasEdits ? nothing.reason : !r ? 'the commit agent died' : r.problem || (clean ? 'only check outputs were left' : `left uncommitted: ${after.dirty.join(', ')}`)
   return { commit: { committed, commitSha: committed ? after.head : null, files, discarded: r?.discarded || [], reason, clean }, head: after.head }
 }
 

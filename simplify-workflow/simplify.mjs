@@ -197,9 +197,9 @@ async function scanComments(files, base, label, phaseName) {
     const chunk = files.slice(c * SCAN_FILES, (c + 1) * SCAN_FILES)
     const rows = chunk.map((f) => `${Object.keys(COMMENT_SYNTAX).find((k) => COMMENT_SYNTAX[k].test(f)) || 'any'} ${shellQuote(f)}`)
     const ranges = base ? `git --literal-pathspecs diff --no-ext-diff --no-color -U0 ${base} -- "$f" | sed -n 's/^@@ [^+]*+\\([0-9,]*\\) @@.*/@ \\1/p'` : 'echo "@ 1,99999999"'
-    const r = await sh(`scan() {\n  i=$((i + 1)); f=$2\n  [ -f "$f" ] || return 0\n  n=$({ ${ranges}; echo @@; cat -- "$f"; } | awk -v syntax="$1" '${COMMENT_SCAN}')\n  [ -z "$n" ] || echo "$i $n"\n}\n${rows.map((l) => `scan ${l}`).join('\n')}\necho "scanned $i"`, `${label}${c ? ` ${c + 1}` : ''}`, phaseName)
-    if (!r || !r.out.endsWith(`scanned ${chunk.length}`)) return null
-    return [...r.out.matchAll(/^(\d+) (\d+)$/gm)].map((m) => [chunk[m[1] - 1], Number(m[2])])
+    const r = await sh(`scan() {\n  i=$((i + 1)); f=$2\n  [ -f "$f" ] || return 0\n  n=$({ ${ranges}; echo @@; cat -- "$f"; } | awk -v syntax="$1" '${COMMENT_SCAN}')\n  [ -z "$n" ] || { m=$((m + 1)); echo "$i $n"; }\n}\n${rows.map((l) => `scan ${l}`).join('\n')}\necho "scanned $i $((m + 0))"`, `${label}${c ? ` ${c + 1}` : ''}`, phaseName)
+    const found = [...(r?.out || '').matchAll(/^(\d+) (\d+)$/gm)].map((m) => [chunk[m[1] - 1], Number(m[2])])
+    return r?.out.endsWith(`scanned ${chunk.length} ${found.length}`) ? found : null
   }))
   return scans.every(Boolean) ? Object.fromEntries(scans.flat()) : null
 }
@@ -227,25 +227,28 @@ async function runCheck(command, label, phaseName) {
   return r && { passed: r.code === 0, output: r.out }
 }
 
-async function readTree(label) {
-  const r = await sh(`echo "head $(git rev-parse HEAD)"\ngit -c core.quotePath=false status --porcelain --untracked-files=all | head -n 100 | sed 's/^/dirty /'`, label, 'Commit')
+async function readTree(label, phaseName = 'Commit') {
+  const r = await sh(`echo "head $(git rev-parse HEAD)"\ngit -c core.quotePath=false status --porcelain --untracked-files=all | head -n 100 | sed 's/^/dirty /'`, label, phaseName)
   const after = (word) => r.out.split('\n').filter((l) => l.startsWith(`${word} `)).map((l) => l.slice(word.length + 1))
   const head = r && after('head')[0]
   return /^[0-9a-f]{40,64}$/.test(head || '') ? { head, dirty: after('dirty').map((l) => l.slice(3)) } : null
 }
 
-async function commitTree(prompt, label) {
+// Commits what the tree holds. The result covers every commit since `since`, as an
+// agent may have committed its own work.
+async function commitTree(prompt, label, since) {
   const nothing = { committed: false, commitSha: null, files: [], discarded: [], reason: 'nothing changed', clean: true }
   const before = await readTree(`${label} tree`)
   if (!before) return { commit: { ...nothing, reason: 'the tree could not be read, so nothing was committed', clean: false }, head: null }
-  if (!before.dirty.length) return { commit: nothing, head: before.head }
-  const r = await run(prompt, { label, phase: 'Commit', schema: COMMIT_SCHEMA, ...COMMIT_OPTS })
-  const after = await readTree(`${label} result`)
-  const committed = after && after.head !== before.head
-  const files = committed ? await shLines(`git -c core.quotePath=false diff --name-only --no-renames ${before.head} HEAD`, `${label} files`, 'Commit') : []
+  const start = since || before.head
+  const hasEdits = before.dirty.length > 0
+  const r = hasEdits ? await run(prompt, { label, phase: 'Commit', schema: COMMIT_SCHEMA, ...COMMIT_OPTS }) : null
+  const after = hasEdits ? await readTree(`${label} result`) : before
+  const committed = after && after.head !== start
+  const files = committed ? await shLines(`git -c core.quotePath=false diff --name-only --no-renames ${start} HEAD`, `${label} files`, 'Commit') : []
   if (!after || !files) return { commit: { ...nothing, reason: 'what the commit holds could not be read', clean: false }, head: null }
   const clean = !after.dirty.length
-  const reason = committed && clean ? null : !r ? 'the commit agent died' : r.problem || (clean ? 'only check outputs were left' : `left uncommitted: ${after.dirty.join(', ')}`)
+  const reason = committed && clean ? null : !hasEdits ? nothing.reason : !r ? 'the commit agent died' : r.problem || (clean ? 'only check outputs were left' : `left uncommitted: ${after.dirty.join(', ')}`)
   return { commit: { committed, commitSha: committed ? after.head : null, files, discarded: r?.discarded || [], reason, clean }, head: after.head }
 }
 
@@ -255,13 +258,13 @@ async function runHash(label) {
 }
 
 phase('Prepare')
-const [scopeFiles, launchStatus, launchHash] = await Promise.all([
+const [scopeFiles, launchTree, launchHash] = await Promise.all([
   shLines(LIST_FILES_CMD, 'list files', 'Prepare'),
-  sh(`${GIT} status --porcelain --untracked-files=all | head -n 20`, 'read tree', 'Prepare'),
+  readTree('read tree', 'Prepare'),
   runHash('hash:tree'),
 ])
-if (!scopeFiles || !launchStatus || launchStatus.out || !launchHash) {
-  const error = launchStatus?.out ? `uncommitted changes, which the run would commit as its own: ${launchStatus.out.split('\n').join(', ')}` : 'the files in scope, the tree or its hash could not be read'
+if (!scopeFiles || !launchTree || launchTree.dirty.length || !launchHash) {
+  const error = launchTree?.dirty.length ? `uncommitted changes, which the run would commit as its own: ${launchTree.dirty.slice(0, 20).join(', ')}` : 'the files in scope, the tree or its hash could not be read'
   log(`simplify skipped: ${error}`)
   return { skipped: 'prepare-failed', error }
 }
@@ -378,6 +381,7 @@ const FIX_SCHEMA = {
 }
 
 const NO_COMMENTS_LINE = 'Write no comments: reshape code that needs one.'
+const NO_COMMIT = 'Commit nothing: the workflow does.'
 const SHARED_TREE_LINE = 'Other agents work in this tree at the same time: run no project-wide command (typecheck, build, lint, test suite).'
 const DELETED_COMMENT_HINT = 'The deleted comment is in the last commits touching the file (`git log -p -n 3 -- <file>`).'
 const FAITHFUL_LINE = 'Implement each as described. Skip one that proves unsafe or impossible once you see the code, and report it in `failed` rather than improvise.'
@@ -438,6 +442,7 @@ async function runChild(scriptPath, childArgs, what) {
 let openingComments = null
 let seeds = input.seeds ?? []
 let startHash = launchHash
+let startHead = launchTree.head
 if (!input.skipComments) {
   phase('Comments')
   const candidates = scopeFiles.filter((f) => PRUNE_EXTS.some((e) => f.endsWith(e)))
@@ -451,6 +456,7 @@ if (!input.skipComments) {
     return { skipped: 'comments-failed', error: openingFailure, comments: { opening: result, closing: null } }
   }
   seeds = result.seeds ?? []
+  if (result.head) startHead = result.head
   if (result.commit?.committed) {
     const hash = await runHash('hash:tree@comments')
     if (hash) startHash = hash
@@ -474,14 +480,13 @@ let proposedTotal = 0
 let approvedTotal = 0
 
 function fixPrompt(output) {
-  const before = openingComments?.commit?.committed ? `${openingComments.commit.commitSha}~1` : 'HEAD'
   return `${REPO}
 
 An automated simplification run has just edited this project, its last edits uncommitted, and the project's check now fails:
 
 ${input.checkCmd}
 
-${output ? `Its output ends with:\n${output}\n\n` : ''}Repair what the run broke with the smallest behaviour-preserving fixes until the check passes, in three rounds at most. A failure ${before} already has is not yours: leave it. When the diff does not settle whose it is, run the failing part in a temporary worktree of that commit; never stash. ${NO_COMMENTS_LINE} Commit nothing: the workflow does.`
+${output ? `Its output ends with:\n${output}\n\n` : ''}Repair what the run broke with the smallest behaviour-preserving fixes until the check passes, in three rounds at most. A failure ${launchTree.head} already has is not yours: leave it. When the diff does not settle whose it is, run the failing part in a temporary worktree of that commit; never stash. ${NO_COMMENTS_LINE} ${NO_COMMIT}`
 }
 
 function topDir(path) {
@@ -560,7 +565,7 @@ Proposals (JSON):
 ${JSON.stringify(findings)}`
 }
 
-const APPLY_LINE = `${NO_COMMENTS_LINE} ${SHARED_TREE_LINE} Verify by reading. In \`applied\`, report only what you changed.`
+const APPLY_LINE = `${NO_COMMENTS_LINE} ${NO_COMMIT} ${SHARED_TREE_LINE} Verify by reading. In \`applied\`, report only what you changed.`
 
 function applyPrompt(approved) {
   return `${REPO}
@@ -646,6 +651,7 @@ const seedChanges = []
 const seedRejected = []
 const seedFailed = []
 let seedsApproved = 0
+let seedFiles = []
 if (seeds.length) {
   phase('Seeds')
   const groups = new Map()
@@ -681,7 +687,6 @@ if (seeds.length) {
         if (!r) {
           for (const seed of approved) {
             seedFailed.push({ ...seed, reason: 'the applier died' })
-            unreportedEdits.add(seed.file)
           }
           return
         }
@@ -709,10 +714,14 @@ if (seeds.length) {
     },
   )
   if (seedDispatched) {
+    seedFiles = await shLines(`${GIT} diff --name-only --no-renames ${startHead}\n${GIT} ls-files -o --exclude-standard`, 'list seed changes', 'Seeds')
+    const made = (c) => !seedFiles || c.files.some((f) => seedFiles.includes(f))
+    for (const c of seedChanges.splice(0)) {
+      if (made(c)) seedChanges.push(c)
+      else seedFailed.push({ ...c, description: c.seed, reason: 'its applier reported it done, but no file it names changed' })
+    }
     const hash = await runHash('hash:tree@seeds')
-    if (hash === startHash) {
-      seedFailed.push(...seedChanges.splice(0).map((c) => ({ ...c, description: c.seed, reason: 'its applier reported it done but changed no file' })))
-    } else if (hash) {
+    if (hash) {
       globalSeen.add(hash)
       lastTreeHash = hash
     } else {
@@ -950,7 +959,7 @@ const commitSummary = [
   ...seedChanges.map(c => `- ${c.description}`),
   ...allChanges.map(c => `- ${firstSentence(c.description)}`),
 ].slice(0, 40).join('\n')
-const { commit, head: committedHead } = await commitTree(commitPrompt(commitSummary), 'commit simplify')
+const { commit, head: committedHead } = await commitTree(commitPrompt(commitSummary), 'commit simplify', startHead)
 let head = committedHead
 log(commit.committed ? `simplify committed as ${commit.commitSha} (${commit.files.length} file(s))` : `simplify committed nothing: ${commit.reason}`)
 const accountedFiles = new Set([...[...allChanges, ...seedChanges].flatMap(c => c.files ?? []), ...filesCreatedDuringRun])
@@ -1024,16 +1033,12 @@ if (abandonedAfterProgress.length) {
 }
 if (unverified) {
   say(`The project was never verified: run the check command manually; an empty list of check failures proves nothing.`, true)
-  if (editedSinceStart) say('The project was edited without verification.', true)
-  else if (editPossible) say('An edit cannot be ruled out and was not verified.', true)
 }
 if (preexistingFailures.length) {
   say(`The project's check already failed before the run, and still does; the run left those failures alone: ${preexistingFailures.map(f => `${f.file}: ${f.message}`).join('; ')}.`)
 }
 if (noCheck) {
   say('No check command could be found for this project, so the absence of check failures means nothing: verify every change the run made, including any it already committed, before relying on or pushing them.', true)
-  if (editedSinceStart) say('The edits were never verified by anything.', true)
-  else if (editPossible) say('Anything the run may have edited was never verified.', true)
 }
 
 const summary = {}
@@ -1067,6 +1072,7 @@ return {
     proposed: seeds.length,
     approved: seedsApproved,
     applied: seedChanges,
+    files: seedFiles ? commit.files.filter(f => seedFiles.includes(f)) : commit.files,
     rejected: seedRejected.map(({ kind, file, symbol, description, reason }) => ({ kind, file, symbol, description, reason })),
     failed: seedFailed.map(({ kind, file, symbol, description, reason }) => ({ kind, file, symbol, description, reason })),
   },

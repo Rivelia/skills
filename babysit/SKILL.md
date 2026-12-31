@@ -11,7 +11,7 @@ You are done when every MR is merged, by a squash commit carrying its `Changelog
 
 ## 1. Resolve the MRs
 
-An argument is an MR: `!988`, `988` or its URL. Without one, take the MR of the current branch: `glab mr list --source-branch "$(git branch --show-current)"`. If there is none, or it is closed or merged, say so and drop it.
+An argument is an MR: `!988`, `988` or its URL. Without one, take the MR of the current branch: `glab mr list --source-branch "$(git branch --show-current)"`. If there is none, or it is closed or merged, or its source or target project is not `origin`'s, say so and drop it.
 
 ## 2. Give each MR a worktree
 
@@ -36,7 +36,7 @@ Apply a `not_fixed` or `reverted` finding that comes with a concrete plan yourse
 
 ## 4. Push
 
-Push only a HEAD a merge-ready run ended on. Any later commit first goes through a new run whose scope is that HEAD, so it covers only what is unseen: a finding's plan, a change from the user's answer, your own fix to the run's output, a pipeline fix. Read its result as in step 3; checks and browser verification do not replace it. After a rebase with conflicts that HEAD is gone, so the resolution gets a narrower review instead: follow [adversarial-review-workflow](../adversarial-review-workflow/SKILL.md) with scope `branch`, the `base` of step 3 and one dimension, over only the files that had conflicts. Hold on its result as in step 3, and on any `finderFailures` or `agent_failed` finding. Only two things need no run: a rebase without conflicts, and a lint, formatting or syntax fix that leaves behaviour unchanged.
+Push only a HEAD a merge-ready run ended on. Any later commit first goes through a new run whose scope is that HEAD, so it covers only what is unseen: a finding's plan, a change from the user's answer, your own fix to the run's output, a pipeline fix. Read its result as in step 3; checks and browser verification do not replace it. After a rebase with conflicts that HEAD is gone, so the resolution gets a narrower review instead: follow [adversarial-review-workflow](../adversarial-review-workflow/SKILL.md) with scope `branch`, the `base` of step 3 and one dimension, over only the files that had conflicts. Hold on any `possiblyDirty`, `finderFailures`, `agent_failed` finding or finding that needs a design choice. Only two things need no run: a rebase without conflicts, and a lint, formatting or syntax fix that leaves behaviour unchanged.
 
 Push with the hooks, never `--no-verify`. A pre-push hook running the whole suite can time out while other workflows load the machine: rerun each failing file alone. When it passes and the diff does not touch it, push again, waiting for the load to drop if need be. When it fails alone too, fix it in the MR's worktree.
 
