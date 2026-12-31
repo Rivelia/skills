@@ -1,16 +1,14 @@
 export const meta = {
   name: 'simplify-converge',
-  description: 'Strip comments with the no-comments workflow and judge its MUST KILL flags and constraints as seeds, loop simplification rounds (find, judge, apply) over a scope until fresh finders come up empty, commit, then strip the comments the appliers wrote',
+  description: 'Strip comments with the no-comments workflow and judge its flags and constraints as seeds, loop simplification rounds (find, judge, apply) over a scope until fresh finders come up empty, commit, then strip the comments the appliers wrote',
   phases: [
-    { title: 'Prepare', detail: 'Sonnet runs the commands listing the scope, the untracked files and the source files with no comment in scope, and hashes the tree', model: 'sonnet' },
-    { title: 'Comments', detail: 'standalone only: the no-comments workflow (no-comments.mjs), in flags mode before the loop and delete-only after the commit' },
-    { title: 'Seeds', detail: 'judge, then apply, the MUST KILL flags and constraints the opening comment pass returned' },
+    { title: 'Prepare', detail: 'lists the scope and hashes the tree' },
+    { title: 'Comments', detail: 'standalone only: the no-comments workflow, in flags mode before the loop and delete-only after the commit' },
+    { title: 'Seeds', detail: 'judge, then apply, the refactors and constraints handed to the run' },
     { title: 'Find', detail: 'read-only agents propose simplifications per batch', model: 'opus' },
-    { title: 'Judge', detail: 'independent gatekeepers strike proposals that are not genuine improvements', model: 'sonnet' },
+    { title: 'Judge', detail: 'gatekeepers strike proposals that are not genuine improvements', model: 'sonnet' },
     { title: 'Apply', detail: 'implement the approved findings per batch' },
-    { title: 'Hash', detail: 'deterministic tree hash after the opening comment pass, the seed stage and each round an applier ran in', model: 'haiku' },
-    { title: 'Discover', detail: 'list untracked files the appliers did not declare', model: 'haiku' },
-    { title: 'Verify', detail: 'project check command: baseline on haiku before the first edit (the opening comment pass, the seed appliers or the first round\'s appliers), then one opus fix-up agent after the loop, over everything the opening comment pass, the seed stage and the rounds edited', model: 'opus' },
+    { title: 'Verify', detail: 'the check command once the loop ends, then an Opus fix-up only when it fails', model: 'opus' },
     { title: 'Commit', detail: 'Sonnet commits what the run left in the tree', model: 'sonnet' },
   ],
 }
@@ -52,23 +50,11 @@ if (input.excludePattern && /\[[^\]]*\[[:=.]|\[:[^\]]*:\]/.test(input.excludePat
   throw new Error('excludePattern: no POSIX bracket expression such as [:alnum:] (grep -E refuses one outside a bracket, and the file list would come out empty); spell the class out, e.g. [A-Za-z0-9]')
 }
 
-const shellQuote = s => `'${s.replace(/'/g, `'\\''`)}'`
-const QUOTED_ROOT = shellQuote(input.root)
-const REPO = `Repository (the project root): ${input.root}. Run every command from there (\`cd ${QUOTED_ROOT}\` first, or \`git -C ${QUOTED_ROOT}\`); every relative path is relative to it.`
-
-// A literal command runs in a subshell after the cd, so an `a || b` inside it
-// cannot run b elsewhere when the cd fails, and a trailing comment cannot
-// swallow the closing parenthesis.
-function rootedCmd(cmd) {
-  return `cd ${QUOTED_ROOT} && (\n${cmd}\n)`
-}
-
 if (input.applyModel !== undefined && (typeof input.applyModel !== 'string' || !input.applyModel.trim())) {
   throw new Error('applyModel: a model name (e.g. opus, sonnet, haiku) when given; omit it to run the appliers on the session model')
 }
 
 const DEFAULT_EXCLUDE = '(^|/)(node_modules|vendor|third_party|dist|build|target|generated)/|\\.min\\.|(^|/)(package-lock\\.json|yarn\\.lock|pnpm-lock\\.yaml|Cargo\\.lock|poetry\\.lock|go\\.sum)$|\\.(json|jsonl|csv|tsv|md|mdx|lock|snap|svg|png|jpe?g|gif|ico|webp|pdf|woff2?|ttf|otf|eot|zip|gz|wasm|so|dylib|dll|exe|bin|jar|war|class|o|a|obj|lib|pyc|tar|tgz|bz2|xz|zst|7z|rar|mp3|mp4|wav|ogg|webm|mov|avi|bmp|tiff?|avif|heic|svgz|docx|xlsx|pptx|db|sqlite|parquet|pkl|npy|flac|mkv|ttc|whl|apk|dmg|iso|rst)$'
-const COMMENT_TOKEN = '//|/\\*|\\(\\*|<!--|#|--|"""|[[:space:]];'
 const SCOPE = input.scope
 const ROOT = input.root
 const BASE = input.base || null
@@ -77,235 +63,13 @@ const EXCLUDE_FLAGS = input.excludePattern ? '' : 'i'
 const EXCLUDE_RE = new RegExp(EXCLUDE, EXCLUDE_FLAGS)
 const PRUNE_EXTS = input.pruneExts.map((e) => (e.startsWith('.') ? e : `.${e}`))
 const GIT = 'git -c core.quotePath=false'
+const REPO = `Repository: ${ROOT}. Report paths relative to it; some may hold brackets, so pass \`--literal-pathspecs\` to git.`
 const LIST_TRACKED_CMD = SCOPE === 'codebase' ? `${GIT} ls-files` : `${GIT} diff --name-only ${BASE}`
 const LIST_UNTRACKED_CMD = `${GIT} ls-files -o --exclude-standard`
-const PREPARE_OPTS = { model: 'sonnet', effort: 'low' }
-
-const COPY_SCHEMA = {
-  type: 'object',
-  properties: {
-    output: { type: 'string', description: 'The command\'s output, verbatim.' },
-    declined: { type: 'string', description: 'Only when you did not run the command: why, in one sentence. Leave output empty then.' },
-  },
-  required: ['output'],
-}
-
-function prepareSections() {
-  const extRe = `\\.(${PRUNE_EXTS.map((e) => e.slice(1).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')})$`
-  const commentRe = `(${COMMENT_TOKEN}|^;)`
-  const addedCommentRe = `^\\+(.*(${COMMENT_TOKEN})|[[:space:]]*[*;])`
-  return [
-    { name: 'files', kind: 'list', cmd: `{ ${LIST_TRACKED_CMD}; ${LIST_UNTRACKED_CMD}; } | sort -u | grep -v${EXCLUDE_FLAGS}E '${EXCLUDE}' | while IFS= read -r f; do [ -f "$f" ] && echo "$f"; done || :` },
-    { name: 'untrackedBaseline', kind: 'list', cmd: LIST_UNTRACKED_CMD },
-    {
-      name: 'noCommentFiles',
-      kind: 'list',
-      cmd: `{ ${LIST_TRACKED_CMD} | sort -u | grep -v${EXCLUDE_FLAGS}E '${EXCLUDE}' | grep -E '${extRe}' | while IFS= read -r f; do [ -f "$f" ] && ! ${SCOPE === 'codebase' ? `grep -qE '${commentRe}' -- "$f"` : `${GIT} --literal-pathspecs diff ${BASE} -- "$f" | grep -qE '${addedCommentRe}'`} && echo "$f"; done; ${LIST_UNTRACKED_CMD} | grep -v${EXCLUDE_FLAGS}E '${EXCLUDE}' | grep -E '${extRe}' | while IFS= read -r f; do [ -f "$f" ] && ! grep -qE '${commentRe}' -- "$f" && echo "$f"; done; } || :`,
-    },
-    { name: 'baselineHash', kind: 'hash', cmd: hashCommand() },
-  ]
-}
-
-const MARKER = '::section::'
-const CHUNK_BYTES = 6000
-const COPY_ATTEMPTS = 3
-const SPLIT_DEPTH = 3
-
-function copyBody(sections) {
-  const body = sections.map((sec) => `echo '${MARKER} ${sec.name}'\n${sec.cmd}`).join('\n')
-  return `cd ${shellQuote(ROOT)} && (
-${body}
-echo '${MARKER} end'
-)`
-}
-
-function copyIntro(what) {
-  return `You are a helper of the simplify workflow the user launched on the repository ${ROOT}. The workflow's script cannot run commands itself, so it asks you to run one and hand back its output: ${what}. The command only reads git state and files; it changes nothing. The \`${MARKER}\` lines are headers the script splits the output on.`
-}
-
-const COPY_RULE = 'Return its entire output verbatim as `output`: every line, in order, nothing added, removed or reworded. The script checks the copy against a checksum. There is nothing to review in it, so you need not open any file.'
-
-function copyPrompt(sections, what) {
-  const ranges = `LC_ALL=C awk -v max=${CHUNK_BYTES} '{ l = length($0) + 1; if (n && b + l > max) { print s, NR - 1; n = 0; b = 0 } if (!n) s = NR; n++; b += l } END { if (n) print s, NR }' "$f"`
-  return `${copyIntro(what)} A long output comes back cut or miscopied, so the command saves the output to a file, prints its path on a \`::file::\` line, numbers the output's lines into parts of at most ${CHUNK_BYTES} bytes, prints one \`::part::\` line per part (first line, last line, cksum), then the first part itself; other helpers fetch the remaining parts from the file.
-
-Run exactly this shell command, unmodified, as a single call:
-
-f=$(mktemp /tmp/simplify-copy.XXXXXX) && ${copyBody(sections)} > "$f" && r=$(${ranges}) && echo "::file:: $f" && echo "$r" | while read -r s e; do echo "::part:: $s $e $(sed -n "$s,\${e}p" "$f" | cksum)"; done && sed -n "$(echo "$r" | head -n 1 | tr ' ' ',')p" "$f"
-
-${COPY_RULE}`
-}
-
-function chunkPrompt(file, what, start, end) {
-  const slice = `sed -n '${start},${end}p' ${shellQuote(file)}`
-  return `${copyIntro(what)} A long output comes back cut or miscopied, so another helper saved it to a file and it is fetched in parts; this part is lines ${start} to ${end}, after a \`::part::\` line carrying their cksum.
-
-Run exactly this shell command, unmodified, as a single call:
-
-echo "::part:: ${start} ${end} $(${slice} | cksum)"; ${slice}
-
-${COPY_RULE}`
-}
-
-function parsePart(output, start, end) {
-  const lines = asCopied(output)
-  const at = lines.findIndex((l) => l.startsWith('::part:: '))
-  const c = at < 0 ? null : /^::part:: (\d+) (\d+) (\d+) (\d+)\s*$/.exec(lines[at])
-  if (!c || +c[1] !== start || +c[2] !== end) return null
-  return verifyChunk(lines.slice(at + 1).join('\n'), { start, end, crc: +c[3], bytes: +c[4] })
-}
-
-function parseHead(output) {
-  const lines = String(output || '').split('\n').map((l) => l.replace(/\r$/, ''))
-  const at = lines.findIndex((l) => /^::file:: \/tmp\/simplify-copy\.\S+\s*$/.test(l))
-  if (at < 0) return null
-  const file = lines[at].trim().slice('::file:: '.length)
-  const chunks = []
-  let i = at + 1
-  for (; i < lines.length; i++) {
-    const c = /^::part:: (\d+) (\d+) (\d+) (\d+)\s*$/.exec(lines[i])
-    if (c) chunks.push({ start: +c[1], end: +c[2], crc: +c[3], bytes: +c[4] })
-    else if (chunks.length) break
-  }
-  if (!chunks.length || chunks.some((c, k) => c.start !== (k ? chunks[k - 1].end + 1 : 1) || c.end < c.start)) return null
-  const first = verifyChunk(lines.slice(i).join('\n'), chunks[0])
-  return first ? { file, chunks, first } : null
-}
-
-function asCopied(text) {
-  return String(text || '').split('\n').map((l) => l.replace(/\r$/, ''))
-}
-
-function unfenced(lines) {
-  const isFence = (l) => /^\s*```\S*\s*$/.test(l)
-  const bare = lines.slice(isFence(lines[0] || '') ? 1 : 0)
-  while (bare.length && bare[bare.length - 1] === '') bare.pop()
-  if (bare.length && isFence(bare[bare.length - 1])) bare.pop()
-  return bare
-}
-
-function withLineCount(lines, count) {
-  const padded = lines.slice()
-  while (padded.length > count && padded[padded.length - 1] === '') padded.pop()
-  while (padded.length < count) padded.push('')
-  return padded.length === count ? padded : null
-}
-
-function matchesChunk(lines, chunk) {
-  const bytes = utf8(lines.map((l) => `${l}\n`).join(''))
-  return bytes.length === chunk.bytes && cksum(bytes) === chunk.crc
-}
-
-function verifyChunk(text, chunk) {
-  const copied = asCopied(text)
-  for (const reading of [copied, unfenced(copied)]) {
-    const lines = withLineCount(reading, chunk.end - chunk.start + 1)
-    if (lines && matchesChunk(lines, chunk)) return lines
-  }
-  return null
-}
-
-// POSIX cksum: CRC-32 with polynomial 0x04C11DB7, MSB first, over the bytes
-// and then the byte count, inverted.
-const CRC_TABLE = Array.from({ length: 256 }, (_, n) => {
-  let c = n << 24
-  for (let k = 0; k < 8; k++) c = c & 0x80000000 ? (c << 1) ^ 0x04c11db7 : c << 1
-  return c >>> 0
-})
-
-function cksum(bytes) {
-  let crc = 0
-  const step = (b) => { crc = ((crc << 8) ^ CRC_TABLE[((crc >>> 24) ^ b) & 0xff]) >>> 0 }
-  for (const b of bytes) step(b)
-  for (let n = bytes.length; n > 0; n = Math.floor(n / 256)) step(n & 0xff)
-  return ~crc >>> 0
-}
-
-function utf8(s) {
-  const out = []
-  for (const ch of s) {
-    const c = ch.codePointAt(0)
-    if (c < 0x80) out.push(c)
-    else if (c < 0x800) out.push(0xc0 | (c >> 6), 0x80 | (c & 63))
-    else if (c < 0x10000) out.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63))
-    else out.push(0xf0 | (c >> 18), 0x80 | ((c >> 12) & 63), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63))
-  }
-  return out
-}
-
-function parseCopy(lines, sections) {
-  const raw = {}
-  let current = null
-  for (const line of lines) {
-    const marker = new RegExp(`^\\s*${MARKER} (\\w+)\\s*$`).exec(line)
-    if (marker) {
-      current = marker[1]
-      raw[current] = []
-      continue
-    }
-    if (current) raw[current].push(line.replace(/\r$/, ''))
-  }
-  if (!raw.end) return null
-  const value = {}
-  for (const sec of sections) {
-    const lines = raw[sec.name]
-    if (!lines) return null
-    if (sec.kind === 'hash') {
-      const hash = /^\s*([0-9a-f]{64})\b/.exec(lines.find((l) => l.trim()) || '')
-      if (!hash) return null
-      value[sec.name] = hash[1]
-    } else {
-      value[sec.name] = [...new Set(lines.map((l) => l.trim()).filter((l) => l && !l.startsWith('```')))].sort()
-    }
-  }
-  return value
-}
-
-async function runCopy(sections, what, label, phase, opts) {
-  const head = await copyAttempts(copyPrompt(sections, what), label, phase, opts, parseHead)
-  if (!head.value) return head
-  const { file, chunks, first } = head.value
-  const rest = await joinRanges(chunks.slice(1).map((c) => () => fetchRange(file, what, c.start, c.end, label, phase, opts, 0)), label)
-  if (!rest.value) return rest
-  const value = parseCopy([...first, ...rest.value], sections)
-  return value ? { value, error: null } : { value: null, error: `the ${label} output lacks a section marker` }
-}
-
-// A copy agent drops or repeats a line of a long list the same way on every
-// retry, so a failed range is halved instead of retried, down to SPLIT_DEPTH.
-async function fetchRange(file, what, start, end, label, phase, opts, depth) {
-  const leaf = depth === SPLIT_DEPTH || start === end
-  const r = await copyAttempts(chunkPrompt(file, what, start, end), `${label} lines ${start}-${end}`, phase, opts, (out) => parsePart(out, start, end), leaf ? COPY_ATTEMPTS : 1)
-  if (r.value || leaf) return r
-  const mid = Math.floor((start + end) / 2)
-  return joinRanges([[start, mid], [mid + 1, end]].map(([s, e]) => () => fetchRange(file, what, s, e, label, phase, opts, depth + 1)), label)
-}
-
-async function joinRanges(thunks, label) {
-  const parts = await parallel(thunks)
-  const failed = parts.find((p) => !p || !p.value)
-  if (failed !== undefined) return failed || { value: null, error: `a ${label} copy threw` }
-  return { value: parts.flatMap((p) => p.value), error: null }
-}
-
-async function copyAttempts(prompt, label, phase, opts, parse, attempts = COPY_ATTEMPTS) {
-  const failures = []
-  for (let attempt = 1; attempt <= attempts; attempt++) {
-    const r = await run(prompt, { label: `${label}.${attempt}`, phase, schema: COPY_SCHEMA, ...opts })
-    const declined = r && r.declined && r.declined.trim()
-    const value = r && !declined ? parse(r.output) : null
-    if (value) return { value, error: null }
-    failures.push(!r ? 'died' : declined ? `declined to run the command (${declined})` : 'returned an output that failed its check')
-  }
-  return { value: null, error: `the ${label} agent failed ${attempts === 1 ? 'once' : `${attempts} times`}: ${failures.join('; ')}` }
-}
-
-function hashCommand() {
-  if (SCOPE === 'codebase') {
-    return '{ git ls-files -z; git ls-files -o --exclude-standard -z; } | sort -zu | xargs -0 -r sha256sum -- | sha256sum'
-  }
-  return `{ git diff ${BASE}...HEAD; git diff HEAD; git status --porcelain -z; git ls-files -o --exclude-standard -z | sort -z | xargs -0 -r sha256sum --; } | sha256sum`
-}
+const LIST_FILES_CMD = `{ ${LIST_TRACKED_CMD}; ${LIST_UNTRACKED_CMD}; } | sort -u | grep -v${EXCLUDE_FLAGS}E '${EXCLUDE}' | while IFS= read -r f; do [ -f "$f" ] && echo "$f"; done || :`
+const HASH_CMD = SCOPE === 'codebase'
+  ? '{ git ls-files -z; git ls-files -o --exclude-standard -z; } | sort -zu | xargs -0 -r sha256sum -- | sha256sum'
+  : `{ git diff ${BASE}...HEAD; git diff HEAD; git status --porcelain -z; git ls-files -o --exclude-standard -z | sort -z | xargs -0 -r sha256sum --; } | sha256sum`
 
 const AGENT_LIMIT_ERRORS = ['WorkflowAgentCapError', 'WorkflowBudgetExceededError']
 
@@ -318,20 +82,190 @@ async function run(prompt, opts) {
   }
 }
 
-phase('Prepare')
-const { value: prep, error: prepError } = await runCopy(prepareSections(), 'the file lists and tree hash the simplify pass starts from', 'prepare', 'Prepare', PREPARE_OPTS)
-if (!prep) {
-  log(`simplify skipped: ${prepError}`)
-  return { skipped: 'prepare-failed', error: prepError }
+const shellQuote = (s) => `'${s.replace(/'/g, `'\\''`)}'`
+
+const RELAY_SCHEMA = {
+  type: 'object',
+  properties: { output: { type: 'string', description: 'Everything the command printed, verbatim.' } },
+  required: ['output'],
 }
-if (prep.files.length === 0) {
+
+let directShell
+
+function parseShell(text) {
+  const lines = String(text || '').split('\n').map((l) => l.replace(/\r$/, ''))
+  const at = lines.findLastIndex((l) => /^\s*::exit:: \d+\s*$/.test(l))
+  return at < 0 ? null : { code: Number(lines[at].match(/\d+/)[0]), out: lines.slice(0, at).join('\n').replace(/\n$/, '') }
+}
+
+async function runDirectly(command) {
+  try {
+    return parseShell(await codemode.OutpostExec({ command, description: 'Workflow step', timeoutSeconds: 600 }))
+  } catch {
+    return null
+  }
+}
+
+const hasDirectShell = () => (directShell ??= (async () => typeof codemode !== 'undefined' && (await runDirectly(`cd ${shellQuote(ROOT)}; echo "::exit:: $?"`))?.code === 0)())
+
+// Runs a command from ROOT: by itself in Vulcain, whose scripts can reach the
+// machine's shell, through a Haiku agent elsewhere or when that fails.
+async function sh(cmd, label, phaseName) {
+  const command = `( cd ${shellQuote(ROOT)} && {\n${cmd}\n} ) 2>&1; printf '\\n::exit:: %s\\n' "$?"`
+  const direct = (await hasDirectShell()) ? await runDirectly(command) : null
+  if (direct) return direct
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    const r = await run(`You are a helper of a workflow the user launched on ${ROOT}, whose script cannot run commands itself. Run exactly this command, once, and do nothing else:\n\n${command}`, { label: `${label}.${attempt}`, phase: phaseName, schema: RELAY_SCHEMA, model: 'haiku', effort: 'low' })
+    const relayed = r && parseShell(r.output)
+    if (relayed) return relayed
+  }
+  return null
+}
+
+const utf8Length = (s) => encodeURIComponent(s).replace(/%../g, '-').length
+
+// Reads an output too long to come back in one piece, checking the size of each part.
+async function shLines(cmd, label, phaseName) {
+  const listed = await sh(`f=$(mktemp) && {\n${cmd}\n} > "$f"\necho "file $f"\nLC_ALL=C awk -v max=${(await hasDirectShell()) ? 12000 : 2500} '{ l = length($0) + 1; if (n && b + l > max) { print s, NR - 1, b; n = 0; b = 0 } if (!n) s = NR; n++; b += l } END { if (n) print s, NR, b }' "$f"`, label, phaseName)
+  const file = /^file (\/\S+)$/m.exec(listed?.out || '')?.[1]
+  if (!file) return null
+  const ranges = [...listed.out.matchAll(/^(\d+) (\d+) (\d+)$/gm)].map((m) => m.slice(1).map(Number))
+  const parts = await parallel(ranges.map(([start, end, bytes]) => async () => {
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      const r = await sh(`sed -n '${start},${end}p' ${file}`, `${label} ${start}-${end}`, phaseName)
+      if (r && r.out.split('\n').length === end - start + 1 && utf8Length(r.out) === bytes - 1) return r.out.split('\n')
+    }
+    return null
+  }))
+  await sh(`rm -f ${file}`, `${label} done`, phaseName)
+  return parts.every(Boolean) ? parts.flat() : null
+}
+
+const COMMENT_SYNTAX = {
+  c: /\.(c|cc|cjs|cpp|cs|css|cts|dart|go|gradle|groovy|h|hh|hpp|java|js|jsx|kt|kts|less|m|mjs|mm|mts|proto|rs|sass|scala|scss|styl|swift|ts|tsx|zig)$/i,
+  markup: /\.(astro|htm|html|svelte|vue|xml)$/i,
+  hash: /\.(bash|cmake|cfg|coffee|ex|exs|gql|graphql|jl|mk|nix|pl|pm|py|pyi|r|rb|sh|tf|toml|yaml|yml|zsh)$/i,
+}
+
+// Prints the line count of a file whose lines in the given ranges hold a comment:
+// tokens inside a string or a URL do not count, every line of a block comment does.
+// Reads one "@ start,count" line per range, "@@", then the file.
+const COMMENT_SCAN = String.raw`BEGIN {
+  q = sprintf("%c", 39)
+  str = "\"([^\"\\\\]|\\\\.)*\"|" q "([^" q "\\\\]|\\\\.)*" q "|` + '`' + String.raw`([^` + '`' + String.raw`\\\\]|\\\\.)*` + '`' + String.raw`"
+  if (syntax == "c") tok = "//|/[*]"
+  else if (syntax == "markup") tok = "//|/[*]|<!--"
+  else if (syntax == "hash") tok = "#|\"\"\"|" q q q
+  else tok = "//|/[*]|[(][*]|<!--|#|--|\"\"\"|" q q q "|;"
+  close_of["/*"] = "*/"; close_of["(*"] = "*)"; close_of["<!--"] = "-->"
+  close_of["\"\"\""] = "\"\"\""; close_of[q q q] = q q q
+}
+!body {
+  if ($0 == "@@") body = 1
+  else { split($2, r, ","); first[++n] = r[1]; last[n] = r[1] + (r[2] == "" ? 1 : r[2]) - 1 }
+  next
+}
+{
+  line++
+  while (k < n && line > last[k + 1]) k++
+  inside = k < n && line >= first[k + 1]
+  hit = open != "" || (syntax == "markup" && index($0, "<!--"))
+  s = $0
+  while (1) {
+    if (open != "") {
+      if (!(i = index(s, open))) break
+      s = substr(s, i + length(open)); open = ""
+    }
+    if (!match(s, str "|" tok)) break
+    t = substr(s, RSTART, RLENGTH); before = substr(s, 1, RSTART - 1); s = substr(s, RSTART + RLENGTH)
+    if (!(t in close_of) && index("\"` + '`' + String.raw`" q, substr(t, 1, 1))) continue
+    if (before ~ /\\$/ || (t == "//" && before ~ /[a-zA-Z]:$/ && s !~ /^[ \t]/) || (t == ";" && before !~ /(^|[ \t])$/)) continue
+    hit = 1
+    if (!(t in close_of)) break
+    open = close_of[t]
+  }
+  if (hit && inside) found = 1
+}
+END { if (found) print line }`
+
+const SCAN_FILES = 400
+
+// Maps each file with a comment in scope to its line count; null when the scan failed.
+async function scanComments(files, base, label, phaseName) {
+  const scans = await parallel(Array.from({ length: Math.ceil(files.length / SCAN_FILES) }, (_, c) => async () => {
+    const chunk = files.slice(c * SCAN_FILES, (c + 1) * SCAN_FILES)
+    const rows = chunk.map((f) => `${Object.keys(COMMENT_SYNTAX).find((k) => COMMENT_SYNTAX[k].test(f)) || 'any'} ${shellQuote(f)}`)
+    const ranges = base ? `git --literal-pathspecs diff --no-ext-diff --no-color -U0 ${base} -- "$f" | sed -n 's/^@@ [^+]*+\\([0-9,]*\\) @@.*/@ \\1/p'` : 'echo "@ 1,99999999"'
+    const r = await sh(`scan() {\n  i=$((i + 1)); f=$2\n  [ -f "$f" ] || return 0\n  n=$({ ${ranges}; echo @@; cat -- "$f"; } | awk -v syntax="$1" '${COMMENT_SCAN}')\n  [ -z "$n" ] || echo "$i $n"\n}\n${rows.map((l) => `scan ${l}`).join('\n')}\necho "scanned $i"`, `${label}${c ? ` ${c + 1}` : ''}`, phaseName)
+    if (!r || !r.out.endsWith(`scanned ${chunk.length}`)) return null
+    return [...r.out.matchAll(/^(\d+) (\d+)$/gm)].map((m) => [chunk[m[1] - 1], Number(m[2])])
+  }))
+  return scans.every(Boolean) ? Object.fromEntries(scans.flat()) : null
+}
+
+// A direct command is killed after ten minutes, with everything it started, and
+// some checks last longer: this one runs as a background job.
+async function runCheck(command, label, phaseName) {
+  const run = `out=$(mktemp); ( cd ${shellQuote(ROOT)} && {\n${command}\n} ) > "$out" 2>&1 < /dev/null; code=$?; tail -c 4000 "$out"; rm -f "$out"`
+  let r = null
+  try {
+    const started = (await hasDirectShell()) && await codemode.OutpostExec({ command: `${run}; printf '\\n::exit:: %s\\n' "$code"`, description: label, runInBackground: 'untilDone' })
+    const jobId = /\bas job ([\w-]+)/.exec(started || '')?.[1]
+    if (jobId) {
+      let running = true
+      for (let waits = 0; running && !r && waits < 40; waits++) {
+        const text = await codemode.JobOutput({ jobId, timeoutSeconds: 225 })
+        r = parseShell(text)
+        running = /still running/.test(text)
+      }
+      if (running && !r) await codemode.JobStop({ jobId })
+    } else {
+      r = await sh(`${run}; exit $code`, label, phaseName)
+    }
+  } catch {}
+  return r && { passed: r.code === 0, output: r.out }
+}
+
+async function readTree(label, since) {
+  const r = await sh(`echo "head $(git rev-parse HEAD)"\ngit -c core.quotePath=false status --porcelain --untracked-files=all | head -n 100 | sed 's/^/dirty /'${since ? `\ngit -c core.quotePath=false diff --name-only --no-renames ${since} HEAD | sed 's/^/file /'` : ''}`, label, 'Commit')
+  const after = (word) => r.out.split('\n').filter((l) => l.startsWith(`${word} `)).map((l) => l.slice(word.length + 1))
+  const head = r && after('head')[0]
+  return /^[0-9a-f]{40,64}$/.test(head || '') ? { head, dirty: after('dirty').map((l) => l.slice(3)), files: after('file') } : null
+}
+
+async function commitTree(prompt, label) {
+  const nothing = { committed: false, commitSha: null, files: [], discarded: [], reason: 'nothing changed', clean: true }
+  const before = await readTree(`${label} tree`)
+  if (before && !before.dirty.length) return { commit: nothing, head: before.head }
+  const r = await run(prompt, { label, phase: 'Commit', schema: COMMIT_SCHEMA, ...COMMIT_OPTS })
+  const after = await readTree(`${label} result`, before?.head)
+  if (!after) return { commit: { ...nothing, reason: 'the tree could not be read after the commit', clean: false }, head: null }
+  const committed = !before || after.head !== before.head
+  const clean = !after.dirty.length
+  const reason = committed && clean ? null : !r ? 'the commit agent died' : r.problem || (clean ? 'only check outputs were left' : `left uncommitted: ${after.dirty.join(', ')}`)
+  return { commit: { committed, commitSha: committed ? after.head : null, files: after.files, discarded: r?.discarded || [], reason, clean }, head: after.head }
+}
+
+async function runHash(label) {
+  const r = await sh(HASH_CMD, label, 'Prepare')
+  return /^([0-9a-f]{64})\b/m.exec(r?.out || '')?.[1] ?? null
+}
+
+phase('Prepare')
+const [scopeFiles, untrackedAtLaunch, launchHash] = await Promise.all([
+  shLines(LIST_FILES_CMD, 'list files', 'Prepare'),
+  shLines(LIST_UNTRACKED_CMD, 'list untracked', 'Prepare'),
+  runHash('hash:tree'),
+])
+if (!scopeFiles || !untrackedAtLaunch || !launchHash) {
+  const error = 'the files in scope or the tree hash could not be read'
+  log(`simplify skipped: ${error}`)
+  return { skipped: 'prepare-failed', error }
+}
+if (scopeFiles.length === 0) {
   log('simplify skipped: no source file in scope after the exclusions')
   return { skipped: 'nothing-to-simplify', error: null }
 }
-const HASH_CMD = hashCommand()
-const untrackedAtLaunch = new Set(prep.untrackedBaseline)
-const noComment = new Set(prep.noCommentFiles)
-const pruneable = prep.files.filter((f) => PRUNE_EXTS.some((e) => f.endsWith(e)) && !noComment.has(f))
 
 const BATCH_SIZE = 15
 const MAX_ROUNDS = 100
@@ -340,30 +274,11 @@ const override = input.model ? { model: input.model, effort: input.effort } : nu
 const simplifyOpts = override ?? { model: 'opus', effort: 'medium' }
 const applyOpts = override ?? { ...(input.applyModel ? { model: input.applyModel.trim() } : {}), effort: 'medium' }
 const seedApplyOpts = { ...(override ? { model: override.model } : input.applyModel ? { model: input.applyModel.trim() } : {}), effort: 'high' }
-const commitOpts = { model: 'sonnet', effort: 'low' }
+const COMMIT_OPTS = { model: 'sonnet', effort: 'low' }
 const judgeOpts = { model: 'sonnet', effort: 'high' }
 const fixOpts = { model: 'opus', effort: 'high' }
-const checkOpts = { model: 'haiku', effort: 'low' }
 
 const GROUPS = ['Performance improvements', 'Code simplifications']
-
-function simplifyPrompt(scope) {
-  return `You are the FINDER in an automated code-simplification loop. Read the code in scope and return every refinement worth making as a finding. Do not edit any files.
-
-Propose refinements that:
-
-1. **Preserve functionality**: change only how the code does something, never what it does.
-
-2. **Follow project standards**: apply the coding standards from CLAUDE.md/AGENTS.md and the docs they reference.
-
-3. **Improve clarity, not compactness**: less nesting, less duplication, clearer names, related logic in one place. A switch or an if/else chain beats a nested ternary, and a helpful abstraction stays even when inlining it would save lines.
-
-4. **Scope**: ${scope}
-
-A finding may create a new file when extracting shared logic genuinely simplifies the code. ${PATHS_LINE}
-
-The same files are re-examined by fresh agents every round until a round finds nothing; only then can the process finish. Returning zero findings is the expected, successful terminal state for code that is already in good shape, not a failure to contribute. Marginal, cosmetic, or judgment-call refinements never clear the bar: renaming an already-clear identifier, extracting a single-use helper, restructuring code that is already readable. Report only the refinements you are sure of.`
-}
 
 const FINDINGS_SCHEMA = {
   type: 'object',
@@ -375,7 +290,7 @@ const FINDINGS_SCHEMA = {
         properties: {
           group: { type: 'string', enum: GROUPS },
           files: { type: 'array', items: { type: 'string' } },
-          description: { type: 'string', description: 'concrete enough for another agent to implement without guessing: name the construct, what to change, and how' },
+          description: { type: 'string', description: 'The construct, the change and how to make it, concrete enough for another agent to implement without guessing.' },
         },
         required: ['group', 'files', 'description'],
       },
@@ -393,7 +308,7 @@ function judgeSchema(count) {
         items: {
           type: 'object',
           properties: {
-            index: { type: 'integer', minimum: 0, maximum: count - 1, description: 'zero-based position of the item in the JSON array you judge' },
+            index: { type: 'integer', minimum: 0, maximum: count - 1, description: 'Zero-based position in the JSON array.' },
             approved: { type: 'boolean' },
             reason: { type: 'string' },
           },
@@ -414,7 +329,7 @@ const APPLY_SCHEMA = {
         type: 'object',
         properties: {
           group: { type: 'string', enum: GROUPS },
-          description: { type: 'string', description: 'One sentence naming what changed.' },
+          description: { type: 'string', description: 'One sentence: what changed.' },
           files: { type: 'array', items: { type: 'string' } },
         },
         required: ['group', 'description', 'files'],
@@ -433,19 +348,7 @@ const APPLY_SCHEMA = {
       },
     },
   },
-  required: ['applied', 'createdFiles'],
-}
-
-const HASH_SCHEMA = {
-  type: 'object',
-  properties: { hash: { type: 'string', pattern: '^[0-9a-f]{64}$' } },
-  required: ['hash'],
-}
-
-const UNTRACKED_SCHEMA = {
-  type: 'object',
-  properties: { untracked: { type: 'array', items: { type: 'string' } } },
-  required: ['untracked'],
+  required: ['applied', 'createdFiles', 'failed'],
 }
 
 const FAILURE_LIST_SCHEMA = {
@@ -460,36 +363,20 @@ const FAILURE_LIST_SCHEMA = {
   },
 }
 
-const CHECK_SCHEMA = {
-  type: 'object',
-  properties: {
-    passed: { type: 'boolean' },
-    failures: FAILURE_LIST_SCHEMA,
-  },
-  required: ['passed', 'failures'],
-}
-
 const FIX_SCHEMA = {
   type: 'object',
   properties: {
-    passed: { type: 'boolean' },
-    fixed: { type: 'array', items: { type: 'string' } },
-    remaining: FAILURE_LIST_SCHEMA,
+    fixed: { type: 'array', items: { type: 'string' }, description: 'One line per repair.' },
+    remaining: { ...FAILURE_LIST_SCHEMA, description: 'What the run broke and you could not repair.' },
+    preexisting: { ...FAILURE_LIST_SCHEMA, description: 'What already failed before the run.' },
   },
-  required: ['passed', 'fixed', 'remaining'],
+  required: ['fixed', 'remaining', 'preexisting'],
 }
 
-const NO_COMMENTS_LINE = 'Write no comments. When code needs one to be understood, reshape the code instead.'
-
-const DELETED_COMMENT_HINT = 'The deleted comment is in the latest commits touching the file (`git --literal-pathspecs log -p -n 3 -- <file>`).'
-
-const FAITHFUL_LINE = 'your job is faithful application, not invention.'
-
-const NO_PROJECT_COMMANDS_LINE = 'Other agents work in this tree concurrently, so do not run project-wide commands (typecheck, build, lint, test suite).'
-
-const PATHS_LINE = "Every path is relative to the project root, with no leading './' and never absolute."
-
-const verdictLine = (item) => `Return one verdict per ${item}, with a one-line reason.`
+const NO_COMMENTS_LINE = 'Write no comments: reshape code that needs one.'
+const SHARED_TREE_LINE = 'Other agents work in this tree at the same time: run no project-wide command (typecheck, build, lint, test suite).'
+const DELETED_COMMENT_HINT = 'The deleted comment is in the last commits touching the file (`git log -p -n 3 -- <file>`).'
+const FAITHFUL_LINE = 'Implement each as described. Skip one that proves unsafe or impossible once you see the code, and report it in `failed` rather than improvise.'
 
 const SEED_APPLY_SCHEMA = {
   type: 'object',
@@ -499,11 +386,11 @@ const SEED_APPLY_SCHEMA = {
       items: {
         type: 'object',
         properties: {
-          index: { type: 'integer', description: 'The seed\'s `index` field, as given in the Seeds JSON (not its position).' },
-          description: { type: 'string', description: 'One sentence naming what changed.' },
+          index: { type: 'integer', description: 'The seed\'s `index` field.' },
+          description: { type: 'string', description: 'One sentence: what changed.' },
           files: { type: 'array', items: { type: 'string' } },
-          kind: { type: 'string', enum: ['reshape', 'type', 'lint', 'test', 'runtime-check'], description: 'reshape for a must-kill seed; for a constraint seed, what now enforces it.' },
-          where: { type: 'string', description: 'For a constraint seed: the symbol, rule or test that enforces it. Empty for a reshape.' },
+          kind: { type: 'string', enum: ['reshape', 'type', 'lint', 'test', 'runtime-check'], description: 'For a constraint, what enforces it; else reshape.' },
+          where: { type: 'string', description: 'For a constraint: the symbol, rule or test that enforces it. Else empty.' },
         },
         required: ['index', 'description', 'files', 'kind', 'where'],
       },
@@ -513,7 +400,7 @@ const SEED_APPLY_SCHEMA = {
       type: 'array',
       items: {
         type: 'object',
-        properties: { index: { type: 'integer', description: 'The seed\'s `index` field, as given in the Seeds JSON (not its position).' }, reason: { type: 'string' } },
+        properties: { index: { type: 'integer', description: 'The seed\'s `index` field.' }, reason: { type: 'string' } },
         required: ['index', 'reason'],
       },
     },
@@ -524,82 +411,27 @@ const SEED_APPLY_SCHEMA = {
 const COMMIT_SCHEMA = {
   type: 'object',
   properties: {
-    committed: { type: 'boolean' },
-    commitSha: { type: ['string', 'null'] },
-    files: { type: 'array', items: { type: 'string' } },
-    discarded: { type: 'array', items: { type: 'string' }, description: 'Untracked outputs of the check command you deleted instead of committing.' },
-    reason: { type: 'string', description: 'When nothing was committed, why in one sentence; empty otherwise.' },
-    head: { type: 'string', description: 'The full sha `git rev-parse HEAD` prints once you are done.' },
-    clean: { type: 'boolean', description: 'Whether your final `git status --porcelain` printed nothing.' },
+    discarded: { type: 'array', items: { type: 'string' }, description: 'Check outputs you deleted.' },
+    problem: { type: 'string', description: 'Why something is left uncommitted. Empty when nothing is.' },
   },
-  required: ['committed', 'commitSha', 'files', 'discarded', 'reason', 'head', 'clean'],
+  required: ['discarded', 'problem'],
 }
-
-const FIND_SWEEP_NOTE = `\n\nThis is a confirmation sweep: every part of the scope has settled. The expected outcome is zero findings. Report only a refinement earlier rounds clearly missed or a cross-file inconsistency they left, never a preference.`
 
 function fileListBlock(files) {
   return files.map(f => `- ${f}`).join('\n')
 }
 
-function touchedBlock(files) {
-  const shown = files.slice(0, 100)
-  const extra = files.length - shown.length
-  return fileListBlock(shown) + (extra > 0 ? `\n…and ${extra} more` : '')
-}
-
-function hashAgentPrompt(cmd) {
-  return `Run exactly this shell command, unmodified:
-
-${rootedCmd(cmd)}
-
-Return the hash it prints as \`hash\`. Do not read, review, or edit any project files.`
-}
-
-async function runHash(cmd, label) {
-  for (let attempt = 1; attempt <= 3; attempt++) {
-    const result = await run(hashAgentPrompt(cmd), {
-      label: `${label}.${attempt}`,
-      phase: 'Hash',
-      schema: HASH_SCHEMA,
-      model: 'haiku',
-      effort: 'low',
-    })
-    if (result?.hash) return result.hash
-  }
-  return null
-}
-
 let discoveryFailed = false
 
 async function discoverUntracked() {
-  const result = await run(
-    `Run exactly this shell command, unmodified:
-
-${rootedCmd(`${LIST_UNTRACKED_CMD} | grep -v${EXCLUDE_FLAGS}E '${EXCLUDE}' || :`)}
-
-Return every path it prints, verbatim, as \`untracked\`. Do not read, review, or edit any project files.`,
-    { label: 'discover:untracked', phase: 'Discover', schema: UNTRACKED_SCHEMA, model: 'haiku', effort: 'low' },
-  )
-  if (!result) {
+  const listed = await shLines(`${LIST_UNTRACKED_CMD} | grep -v${EXCLUDE_FLAGS}E '${EXCLUDE}' || :`, 'discover untracked', 'Verify')
+  if (!listed) {
     discoveryFailed = true
-    log('discovery agent died; undeclared new files, if any, will not be verified or have their comments stripped')
+    log('the untracked files could not be listed; undeclared new files, if any, will not have their comments stripped')
     return []
   }
-  const before = new Set([...prep.untrackedBaseline, ...known])
-  return result.untracked.filter(f => !before.has(f))
-}
-
-function runCheck(label) {
-  return run(
-    `${REPO}
-
-Run exactly this shell command, unmodified:
-
-${rootedCmd(input.checkCmd)}
-
-For every failure it reports, return the implicated file path and a concise one-line message. ${PATHS_LINE} Do not edit any project files.`,
-    { label, phase: 'Verify', schema: CHECK_SCHEMA, ...checkOpts },
-  )
+  const before = new Set([...untrackedAtLaunch, ...known])
+  return listed.filter(f => !before.has(f))
 }
 
 async function runChild(scriptPath, childArgs, what) {
@@ -612,45 +444,26 @@ async function runChild(scriptPath, childArgs, what) {
   }
 }
 
-let simplifyVerification = input.checkCmd ? 'no-changes' : 'not-configured'
-const baselineReady = (async () => {
-  if (!input.checkCmd) return null
-  for (let attempt = 1; attempt <= 3; attempt++) {
-    const baseline = await runCheck(`check:baseline.${attempt}`)
-    if (!baseline) continue
-    if (!baseline.passed) {
-      log(baseline.failures.length
-        ? `baseline check already failing: ${baseline.failures.length} pre-existing failure(s) will be ignored`
-        : 'baseline check already failing but named no file; no check failure will be attributed to this run')
-    }
-    return baseline
-  }
-  simplifyVerification = 'baseline-failed'
-  log('verification disabled: baseline check failed 3 times; no check failures will be attributed to this run')
-  return null
-})()
-
 let openingComments = null
 let seeds = input.seeds ?? []
-let startHash = prep.baselineHash
+let startHash = launchHash
 if (!input.skipComments) {
   phase('Comments')
-  await baselineReady
-  const { result, error } = await runChild(input.noCommentsScript, { mode: 'flags', root: ROOT, files: pruneable, ...(BASE ? { base: BASE } : {}), ...(input.checkCmd ? { checks: input.checkCmd } : {}), tag: 'opening' }, 'opening comment pass')
+  const candidates = scopeFiles.filter((f) => PRUNE_EXTS.some((e) => f.endsWith(e)))
+  const lines = await scanComments(candidates, BASE, 'scan comments', 'Comments')
+  if (!lines) log('the comment scan failed; every candidate goes to Comment Sicko')
+  const { result, error } = await runChild(input.noCommentsScript, { mode: 'flags', root: ROOT, files: lines ? Object.keys(lines) : candidates, ...(lines ? { lines } : {}), ...(BASE ? { base: BASE } : {}), ...(input.checkCmd ? { checks: input.checkCmd } : {}), tag: 'opening' }, 'opening comment pass')
   openingComments = result
-  const openingFailure = error
-    || (result.commit?.reason === 'the commit agent died' && 'the opening comment pass\'s commit agent died, so its edits may sit uncommitted in the working tree')
-    || (result.commit && result.commit.clean !== true && 'the opening comment pass\'s commit agent did not report a clean tree, so its edits may sit uncommitted in the working tree')
-    || (result.commit?.committed && !result.head && 'the opening comment pass\'s commit agent reported no valid HEAD sha')
+  const openingFailure = error || (result.commit && result.commit.clean !== true && 'the opening comment pass did not commit its edits, which may sit uncommitted in the working tree')
   if (openingFailure) {
     log(`simplify skipped: ${openingFailure}`)
     return { skipped: 'comments-failed', error: openingFailure, comments: { opening: result, closing: null } }
   }
   seeds = result.seeds ?? []
   if (result.commit?.committed) {
-    const hash = await runHash(HASH_CMD, 'hash:tree@comments')
+    const hash = await runHash('hash:tree@comments')
     if (hash) startHash = hash
-    else log('hash agent could not hash the tree after the opening comment pass; the first round may read it as moved')
+    else log('the tree could not be hashed after the opening comment pass; the first round may read it as moved')
   }
 }
 
@@ -669,36 +482,15 @@ const dispatchedTargets = new Set()
 let proposedTotal = 0
 let approvedTotal = 0
 
-function runFix(label, touched, cause, baseline) {
-  let baselineNote = ''
-  if (baseline.failures.length) {
-    baselineNote = `\n\nThese failures existed BEFORE the run and are NOT yours to fix. Do not list them in \`remaining\`:\n${baseline.failures.map(f => `- ${f.file}: ${f.message}`).join('\n')}\n\nThe command will therefore still exit non-zero at the end: \`passed\` means "no run-caused failures remain", not "the command exits 0".`
-  } else if (!baseline.passed) {
-    baselineNote = `\n\nThis command ALREADY exited non-zero BEFORE the run, and the baseline could not tie that failure to any file. It is NOT yours to fix and the command will still exit non-zero at the end. Report passed=true unless you can tie a specific failure to the edits this run made; do not list a failure you cannot tie to them in \`remaining\`.`
-  }
-  const touchedNote = touched.length ? '; the files it touched are listed below' : ''
-  const traceNote = touched.length ? ', which will be in or traceable to the touched files' : ''
-  const touchedSection = touched.length
-    ? `\n\nFiles touched by the run:\n${touchedBlock(touched)}`
-    : `\n\nWhich files the run touched could not be recorded, so nothing bounds where the breakage is.`
-  return run(
-    `${REPO}
+function fixPrompt(output) {
+  const before = openingComments?.commit?.committed ? `${openingComments.commit.commitSha}~1` : 'HEAD'
+  return `${REPO}
 
-Run exactly this shell command:
+An automated simplification run has just edited this project, its last edits uncommitted, and the project's check now fails:
 
-${rootedCmd(input.checkCmd)}
+${input.checkCmd}
 
-An automated ${cause} run has just edited this project${touchedNote}. If the command fails, fix the failures the run caused${traceNote}, then re-run the command, repeating until it passes or you have made three rounds of fixes. Keep every fix minimal and behavior-preserving. ${NO_COMMENTS_LINE}${baselineNote}${touchedSection}
-
-Report \`passed\` for the final state, one line per repair in \`fixed\`, and any run-caused failures still present in \`remaining\`. ${PATHS_LINE}`,
-    { label, phase: 'Verify', schema: FIX_SCHEMA, ...fixOpts },
-  )
-}
-
-function fixFailures(fix, cause) {
-  if (fix.passed || fix.remaining.length) return fix.remaining
-  log(`${cause} fix-up reports the check still failing but listed no failure`)
-  return [{ file: null, message: `check command still failing after the ${cause} fix-up, which named no specific failure` }]
+${output ? `Its output ends with:\n${output}\n\n` : ''}Repair what the run broke with the smallest behaviour-preserving fixes until the check passes, in three rounds at most. A failure ${before} already has is not yours: leave it. When the diff does not settle whose it is, run the failing part in a temporary worktree of that commit; never stash. ${NO_COMMENTS_LINE} Commit nothing: the workflow does.`
 }
 
 function topDir(path) {
@@ -713,7 +505,7 @@ const isPending = (b) => b.status === 'active' || b.status === 'retrying'
 
 const batches = []
 const byDir = new Map()
-for (const path of prep.files) {
+for (const path of scopeFiles) {
   const dir = topDir(path)
   if (!byDir.has(dir)) byDir.set(dir, [])
   byDir.get(dir).push(path)
@@ -724,114 +516,104 @@ for (const [dir, files] of byDir) {
     batches.push(newBatch(name, dir, files.slice(i, i + BATCH_SIZE)))
   }
 }
-log(`${prep.files.length} files across ${batches.length} batches (scope: ${input.scope})`)
+log(`${scopeFiles.length} files across ${batches.length} batches (scope: ${input.scope})`)
 
-const known = new Set(prep.files)
+const known = new Set(scopeFiles)
 
 const unanalyzedFiles = []
 
 const abandonedAfterProgress = []
 
-const scopeNote =
-  input.scope === 'codebase'
-    ? ''
-    : `\n\nFor each file, first run \`git --literal-pathspecs diff ${input.base} -- <file>\`, and propose changes only to the code that diff touched.`
-
 const wholeFile = new Set(untrackedAtLaunch)
 
-function batchScopeNote(files) {
+function batchScope(files) {
   if (input.scope === 'codebase') return ''
   const fresh = files.filter(f => wholeFile.has(f))
-  const freshNote = fresh.length
-    ? `\n\nThese files are new and have no diff against ${input.base}, so treat their entire contents as in scope:\n${fileListBlock(fresh)}`
-    : ''
-  return (fresh.length === files.length ? '' : scopeNote) + freshNote
+  const changed = `Propose changes only to the code \`git diff ${input.base} -- <file>\` touches`
+  if (!fresh.length) return `${changed}.`
+  return fresh.length === files.length ? '' : `${changed}, and anywhere in these new files: ${fresh.join(', ')}.`
 }
 
 function finderPrompt(batch, isSweep) {
-  const focus = `Examine ONLY these files:\n${fileListBlock(batch.files)}${batchScopeNote(batch.files)}\n\nYou may read any other project files for context. ${NO_PROJECT_COMMANDS_LINE}`
-  const visitNote = batch.visits > 0 ? `\n\nThis is visit ${batch.visits + 1} to these files; previous rounds already simplified them.` : ''
-  return `${REPO}\n\n` + simplifyPrompt(focus) + (isSweep ? FIND_SWEEP_NOTE : visitNote)
-}
-
-const SCOPE_TEXT = input.scope === 'codebase' ? 'the entire codebase' : `code changed relative to ${input.base}`
-
-function judgePrompt(findings, isSweep) {
-  const sweepNote = isSweep
-    ? `\n\nThese proposals come from a confirmation sweep. Earlier rounds already refined this scope and every batch had settled, and an approval reopens it for another round. Judge each proposal on the same standard as any other. The sweep exists to catch what earlier rounds genuinely missed, not to relitigate choices they already made.`
-    : ''
+  const note = isSweep
+    ? 'This is the last sweep, over the files the run changed: report only what earlier rounds clearly missed or an inconsistency they left between files.'
+    : batch.visits > 0 ? `Earlier rounds already simplified these files ${batch.visits === 1 ? 'once' : `${batch.visits} times`}.` : ''
   return `${REPO}
 
-You are the independent gatekeeper in an automated code-simplification loop. A finder agent proposed the simplifications below.
+You are the finder of an automated code-simplification loop. Report every refinement worth making in the files below, and edit nothing. A refinement:
+- keeps behaviour exactly;
+- follows the standards in the project's agent docs (CLAUDE.md, AGENTS.md and the docs they reference);
+- makes the code clearer, not merely shorter: less nesting or duplication, clearer names, related logic in one place, a new file when shared logic calls for one. A switch or an if/else chain beats a nested ternary, and a helpful abstraction stays even when inlining it saves lines.
+
+Fresh agents re-read these files until one finds nothing, so an empty list is the expected end, not a failure. Leave out the marginal, the cosmetic and the judgement calls: renaming a clear identifier, extracting a single-use helper, restructuring readable code.
+
+${SHARED_TREE_LINE}
+
+${[batchScope(batch.files), note].filter(Boolean).join(' ')}
+Files:
+${fileListBlock(batch.files)}`
+}
+
+const SCOPE_TEXT = input.scope === 'codebase' ? 'the entire codebase' : `the code changed since ${input.base}`
+
+const verdictLine = (item) => `Edit nothing. ${SHARED_TREE_LINE} Return one verdict per ${item}, with a one-line reason.`
+
+function judgePrompt(findings, isSweep) {
+  return `${REPO}
+
+You gate an automated code-simplification loop over ${SCOPE_TEXT}. Approve a proposal only when it clearly keeps behaviour and makes the code easier to read or maintain by enough to justify touching settled code. Reject the cosmetic and the preferential (a clear name changed, readable code reshuffled), an extraction that removes no real duplication, what is too vague to apply as written or reaches beyond the scope, and whatever leaves you in doubt.
+
+${verdictLine('proposal')}${isSweep ? '\n\nThese come from a last sweep, and an approval starts another round: approve what earlier rounds genuinely missed, never a choice they already made.' : ''}
 
 Proposals (JSON):
-${JSON.stringify(findings)}
-
-Approve a proposal only when it clearly preserves behavior and leaves the code easier to read or maintain by a margin that justifies touching settled code. Reject:
-- cosmetic and preference-level changes: renaming an already-clear identifier, reshuffling already-readable code, style churn;
-- abstractions or extractions that do not remove real duplication;
-- proposals too vague to implement safely exactly as described.
-When in doubt, reject.${sweepNote}
-
-The scope of this loop is ${SCOPE_TEXT}; reject proposals reaching beyond it as out of scope.
-
-Do not edit any files. ${NO_PROJECT_COMMANDS_LINE} ${verdictLine('proposal')}`
+${JSON.stringify(findings)}`
 }
+
+const APPLY_LINE = `${NO_COMMENTS_LINE} ${SHARED_TREE_LINE} Verify by reading. In \`applied\`, report only what you changed.`
 
 function applyPrompt(approved) {
   return `${REPO}
 
-Implement the following code-simplification findings exactly as described. Each was proposed by a finder agent and validated by an independent judge; ${FAITHFUL_LINE}
+Apply the code simplifications below, which an independent judge approved, keeping behaviour exactly. ${FAITHFUL_LINE} ${APPLY_LINE}
 
-Findings (JSON):
-${JSON.stringify(approved)}
-
-Preserve behavior exactly. ${NO_COMMENTS_LINE} If a finding proves unsafe or impossible as described once you see the code, skip it and record it in \`failed\` instead of improvising an alternative.
-
-${NO_PROJECT_COMMANDS_LINE} Verify your edits by reading the code.
-
-Report in \`applied\` only the changes you actually made, every file you created in \`createdFiles\`, and every finding you skipped in \`failed\`. ${PATHS_LINE} For files you edited, use exactly the paths as they appear in the findings above.`
+Simplifications (JSON):
+${JSON.stringify(approved)}`
 }
 
 function seedJudgePrompt(list) {
   return `${REPO}
 
-You are the independent gatekeeper for the refactors a comment pass or a debt review asked for. The comment pass deleted comments that excused surprising code and flagged the code to reshape (must-kill), and deleted comments claiming a constraint, to be enforced in code instead (constraint). ${DELETED_COMMENT_HINT} The debt review read the whole change and named debt to remove without changing behaviour (debt).
+You gate the refactors a comment pass or a debt review asked for, over ${SCOPE_TEXT}. Approve a seed that can be done as stated:
+- must-kill: a comment excusing surprising code was deleted, and a rename, extraction, type or rearchitecture in scope makes the behaviour obvious without it.
+- constraint: a comment claiming a constraint was deleted, and a type, a lint rule, a test or a runtime check in scope can enforce it as stated.
+- debt: the change it describes removes the debt and keeps behaviour; it may reach the files it names outside the scope.
+Reject a seed that rests on a claim the code contradicts. ${DELETED_COMMENT_HINT}
+
+${verdictLine('seed')}
 
 Seeds (JSON):
-${JSON.stringify(list.map(({ kind, file, symbol, description }) => ({ kind, file, symbol, description })))}
-
-Approve a must-kill seed when a rename, an extraction, a type or a rearchitecture within scope makes the behaviour obvious without the deleted comment. Approve a constraint seed when a type, a lint rule, a test or a runtime check within scope can enforce the constraint as stated. Approve a debt seed when the change it describes removes the debt and keeps behaviour; it may reach the files it names outside the scope. Reject a must-kill or constraint seed that reaches beyond the scope (${SCOPE_TEXT}), and any seed that cannot be implemented as stated or rests on a claim the code contradicts.
-
-Do not edit any files. ${NO_PROJECT_COMMANDS_LINE} ${verdictLine('seed')}`
+${JSON.stringify(list.map(({ kind, file, symbol, description }) => ({ kind, file, symbol, description })))}`
 }
 
 function seedApplyPrompt(approved) {
   return `${REPO}
 
-Implement the seeds below, in order. A comment pass or a debt review flagged each one and an independent judge approved it; ${FAITHFUL_LINE}
-- must-kill: reshape the named symbol (rename, extract, type or rearchitect) so the behaviour the deleted comment explained is obvious without prose. Implement the smallest root-cause fix in scope, remove every named workaround, and never bolt on symptom guards.
-- constraint: encode the cheapest enforcement: a type; else a lint rule; else a test; and a runtime check only when none of those can express the constraint.
-- debt: make the change it describes without changing behaviour, in the files it names.
+Apply the seeds below in order; an independent judge approved them. ${FAITHFUL_LINE}
+- must-kill: reshape the named symbol (rename, extract, type or rearchitect) until the behaviour its deleted comment explained is obvious. Make the smallest root-cause fix in scope, remove every named workaround, bolt on no symptom guard.
+- constraint: encode the cheapest enforcement: a type; else a lint rule; else a test; a runtime check only when none of those can express it.
+- debt: make the change it describes in the files it names, keeping behaviour.
 
-${DELETED_COMMENT_HINT} ${NO_COMMENTS_LINE} If a seed proves unsafe or impossible once you see the code, skip it and record it in \`failed\` instead of improvising an alternative. ${NO_PROJECT_COMMANDS_LINE} Verify your edits by reading the code.
+${DELETED_COMMENT_HINT} ${APPLY_LINE}
 
-Seeds (JSON, each with its index):
-${JSON.stringify(approved)}
-
-Report in \`applied\` only the seeds you actually applied, every file you created in \`createdFiles\`, and every seed you skipped in \`failed\`. ${PATHS_LINE}`
+Seeds (JSON):
+${JSON.stringify(approved)}`
 }
 
 function commitPrompt(summary) {
-  const checkOutputs = input.checkCmd
-    ? `, except outputs of this check command, which the workflow ran:\n\n${input.checkCmd}\n\nDelete every untracked path that command wrote, such as build output, a coverage report, test results or a cache, before staging. ${PATHS_LINE} Stage everything else`
-    : '. Stage them all'
   return `${REPO}
 
-The simplify workflow has just edited this repository, which was clean when it started, so every path \`git status --porcelain --untracked-files=all\` lists is its own${checkOutputs} with \`git add -A\` and \`git commit\` with a message in the project's commit convention (read \`git log --format=%s -n 20\` and the agent docs, CLAUDE.md or AGENTS.md), with no attribution lines or trailers. The subject says the code was simplified; the body may list the changes:
-${summary || '- (no change was recorded; check failures may have been repaired)'}
-
-Finish with \`git status --porcelain\` and make sure nothing remains dirty.`
+The simplify workflow has just edited this repository, which was clean before. ${input.checkCmd ? 'Delete the untracked files the check command below wrote, then commit' : 'Commit'} everything else \`git status\` lists, in one commit following the project's commit convention (see \`git log\` and its agent docs), with no attribution lines or trailers. The subject says the code was simplified. The body may list:
+${summary || '- (no change was recorded; check failures may have been repaired)'}${input.checkCmd ? `\n\nThe check command:\n${input.checkCmd}` : ''}`
 }
 
 function assignNewFile(path) {
@@ -905,7 +687,7 @@ if (seeds.length) {
       treeEdited = true
       seedDispatched = true
       for (const seed of approved) dispatchedTargets.add(seed.file)
-      return applySerially(() => baselineReady.then(() => run(seedApplyPrompt(approved), { label: `apply:seeds ${prev.name}`, phase: 'Seeds', schema: SEED_APPLY_SCHEMA, ...seedApplyOpts }))).then((r) => {
+      return applySerially(() => run(seedApplyPrompt(approved), { label: `apply:seeds ${prev.name}`, phase: 'Seeds', schema: SEED_APPLY_SCHEMA, ...seedApplyOpts })).then((r) => {
         if (!r) {
           for (const seed of approved) seedFailed.push({ ...seed, reason: 'the applier died' })
           return
@@ -934,16 +716,34 @@ if (seeds.length) {
     },
   )
   if (seedDispatched) {
-    const hash = await runHash(HASH_CMD, 'hash:tree@seeds')
+    const hash = await runHash('hash:tree@seeds')
     if (hash) {
       globalSeen.add(hash)
       lastTreeHash = hash
     } else {
       lastTreeHash = null
-      log('hash agent could not hash the tree after the seed stage; the first round hashes it again')
+      log('the tree could not be hashed after the seed stage; the first round hashes it again')
     }
   }
   log(`seed stage: ${seedsApproved} approved, ${seedChanges.length} applied, ${seedRejected.length} rejected, ${seedFailed.length} failed`)
+}
+
+const changedSinceSweep = new Set()
+let sweepBatches = []
+
+// Every changed file was read again by its own batch, so only changes that span
+// several batches leave something no finder has seen together.
+function nextSweep() {
+  const retrying = sweepBatches.filter(b => b.status === 'retrying')
+  if (retrying.length) return retrying
+  const owners = new Set(batches.filter(b => b.status !== 'abandoned' && b.files.some(f => changedSinceSweep.has(f))))
+  const files = [...changedSinceSweep].sort()
+  changedSinceSweep.clear()
+  sweepBatches = []
+  if (owners.size > 1) {
+    for (let i = 0; i < files.length; i += BATCH_SIZE) sweepBatches.push({ ...newBatch(`sweep#${i / BATCH_SIZE + 1}`, null, files.slice(i, i + BATCH_SIZE)), progress: 'read' })
+  }
+  return sweepBatches
 }
 
 while (true) {
@@ -953,7 +753,11 @@ while (true) {
   }
   let targets = batches.filter(isPending)
   const isSweep = targets.length === 0
-  if (isSweep) targets = batches.filter(b => b.status !== 'abandoned')
+  if (isSweep) targets = nextSweep()
+  if (targets.length === 0 && batches.some(b => b.status !== 'abandoned')) {
+    log(`converged after ${iterations} round(s)`)
+    break
+  }
   if (targets.length === 0) {
     const anyRead = batches.some(b => b.progress !== 'unread')
     stopReason = anyRead || treeEdited ? 'all-batches-abandoned-after-progress' : 'all-batches-abandoned'
@@ -973,7 +777,7 @@ while (true) {
   iterations++
   if (isSweep) {
     sweeps++
-    log(`round ${iterations}: confirmation sweep ${sweeps} over ${targets.length} batches`)
+    log(`round ${iterations}: sweep ${sweeps} over the changed files, in ${targets.length} batch(es)`)
   } else {
     log(`round ${iterations}: ${targets.length}/${batches.length} batches active`)
   }
@@ -1020,25 +824,22 @@ while (true) {
       batch.progress = 'edited'
       const approvedFiles = approved.flatMap(f => f.files ?? [])
       for (const file of approvedFiles) dispatchedTargets.add(file)
-      return applyExclusively(approvedFiles, () => baselineReady.then(() => run(applyPrompt(approved), {
+      return applyExclusively(approvedFiles, () => run(applyPrompt(approved), {
         label: `apply:${batch.name}@${iterations}`,
         phase: 'Apply',
         schema: APPLY_SCHEMA,
         ...applyOpts,
-      }))).then(r => ({ status: 'applied', proposed: prev.findings.length, approved: approved.length, rejected, report: r }))
+      })).then(r => ({ status: 'applied', proposed: prev.findings.length, approved: approved.length, rejected, report: r }))
     },
   )
-  await baselineReady
 
   const newFiles = []
   const revived = new Set()
   let roundApplied = 0
-  let roundHadDead = false
   for (let i = 0; i < targets.length; i++) {
     const batch = targets[i]
     const r = results[i]
     if (!r || r.status === 'finder-dead' || r.status === 'judge-dead' || (r.status === 'applied' && !r.report)) {
-      roundHadDead = true
       batch.status = batch.status === 'retrying' ? 'abandoned' : 'retrying'
       if (batch.status === 'abandoned') {
         if (batch.progress === 'unread') {
@@ -1088,6 +889,7 @@ while (true) {
     for (const change of applied) {
       for (const f of change.files ?? []) {
         if (!known.has(f)) continue
+        changedSinceSweep.add(f)
         const owner = batches.find(b => b !== batch && b.status !== 'abandoned' && b.files.includes(f))
         if (owner) revived.add(owner)
       }
@@ -1097,23 +899,20 @@ while (true) {
   for (const b of revived) if (b.status === 'settled') b.status = 'active'
   for (const f of newFiles) assignNewFile(f)
 
-  const treeHash = roundDispatched || !lastTreeHash ? await runHash(HASH_CMD, `hash:tree@${iterations}`) : lastTreeHash
+  const treeHash = roundDispatched || !lastTreeHash ? await runHash(`hash:tree@${iterations}`) : lastTreeHash
   if (!treeHash) {
     stopReason = 'hash-unavailable'
-    log(`round ${iterations}: hash agent could not return a hash, so convergence cannot be confirmed; stopping and reporting the work done so far`)
+    log(`round ${iterations}: the tree could not be hashed, so convergence cannot be confirmed; stopping and reporting the work done so far`)
     break
   }
   lastTreeHash = treeHash
   if (globalSeen.has(treeHash)) {
-    if (isSweep && roundApplied === 0 && !roundHadDead) {
-      stopReason = 'converged'
-      log(`round ${iterations}: sweep confirms convergence; no findings survived judging`)
-      break
-    }
     log(`round ${iterations}: no new tree state`)
   } else {
     globalSeen.add(treeHash)
     log(`round ${iterations}: tree changed (${roundApplied} changes applied)`)
+    const unreported = targets.filter((b, i) => results[i]?.status === 'applied' && !results[i].report?.applied?.length).flatMap(b => b.files)
+    for (const b of batches) if (b.status === 'settled' && b.files.some(f => unreported.includes(f))) b.status = 'active'
   }
 }
 
@@ -1123,31 +922,35 @@ function touchedFiles() {
   return [...new Set([...reportedEdits, ...dispatchedInScope, ...filesCreatedDuringRun])]
 }
 
-const baseline = await baselineReady
 const openingFiles = openingComments?.commit?.committed ? openingComments.commit.files : []
 const treeMoved = globalSeen.size > 1 || openingFiles.length > 0 || (treeEdited && stopReason === 'hash-unavailable')
 let undeclaredFiles = []
 if (treeMoved) {
   undeclaredFiles = await discoverUntracked()
-  if (undeclaredFiles.length) log(`${undeclaredFiles.length} file(s) appeared during the run without being declared: ${touchedBlock(undeclaredFiles)}`)
+  if (undeclaredFiles.length) log(`${undeclaredFiles.length} file(s) appeared during the run without being declared: ${undeclaredFiles.join(', ')}`)
 }
 
-let fixEdited = false
-if (baseline && treeMoved) {
-  const touched = [...new Set([...touchedFiles(), ...openingFiles, ...undeclaredFiles])]
-  const fix = await runFix('fix:simplify', touched, 'code-simplification', baseline)
-  if (!fix) {
-    simplifyVerification = 'fixup-died'
-    log('fix-up agent died; project state unverified')
-  } else {
-    simplifyVerification = 'ran'
-    outstandingFailures = fixFailures(fix, 'code-simplification')
-    if (fix.fixed.length) {
-      fixEdited = true
-      log(`fix-up repaired ${fix.fixed.length} issue(s)`)
-    }
-    if (fix.remaining.length) {
-      log(`fix-up leaves ${fix.remaining.length} failure(s) unresolved`)
+let simplifyVerification = input.checkCmd ? 'no-changes' : 'not-configured'
+let preexistingFailures = []
+if (input.checkCmd && treeMoved) {
+  phase('Verify')
+  simplifyVerification = 'ran'
+  const check = await runCheck(input.checkCmd, 'check', 'Verify')
+  if (!check?.passed) {
+    log(`the check ${check ? 'fails' : 'could not run'} after the run; a fix-up looks at it`)
+    const fix = await run(fixPrompt(check?.output), { label: 'fix:simplify', phase: 'Verify', schema: FIX_SCHEMA, ...fixOpts })
+    if (!fix) {
+      simplifyVerification = 'fixup-died'
+      log('fix-up agent died; project state unverified')
+    } else {
+      outstandingFailures = fix.remaining
+      preexistingFailures = fix.preexisting
+      if (!fix.remaining.length && !fix.preexisting.length) {
+        const recheck = await runCheck(input.checkCmd, 'check after fix-up', 'Verify')
+        if (!recheck) simplifyVerification = 'unverified'
+        else if (!recheck.passed) outstandingFailures = [{ file: null, message: 'the check still fails after the fix-up, which named no failure' }]
+      }
+      log(`fix-up: ${fix.fixed.length} repaired, ${outstandingFailures.length} left, ${fix.preexisting.length} there before the run`)
     }
   }
 }
@@ -1157,11 +960,8 @@ const commitSummary = [
   ...seedChanges.map(c => `- ${c.description}`),
   ...allChanges.map(c => `- ${firstSentence(c.description)}`),
 ].slice(0, 40).join('\n')
-const commitResult = await run(commitPrompt(commitSummary), { label: 'commit simplify', phase: 'Commit', schema: COMMIT_SCHEMA, ...commitOpts })
-const commit = commitResult
-  ? { committed: commitResult.committed === true, commitSha: commitResult.committed ? commitResult.commitSha : null, files: commitResult.files || [], discarded: commitResult.discarded || [], reason: commitResult.reason || null, clean: commitResult.clean === true }
-  : { committed: false, commitSha: null, files: [], discarded: [], reason: 'the commit agent died', clean: false }
-let head = commitResult && /^[0-9a-f]{7,64}$/.test(commitResult.head || '') ? commitResult.head : null
+const { commit, head: committedHead } = await commitTree(commitPrompt(commitSummary), 'commit simplify')
+let head = committedHead
 log(commit.committed ? `simplify committed as ${commit.commitSha} (${commit.files.length} file(s))` : `simplify committed nothing: ${commit.reason}`)
 const isDiscarded = (f) => commit.discarded.some(d => f === d || f.startsWith(d.replace(/\/*$/, '/')))
 undeclaredFiles = undeclaredFiles.filter(f => !isDiscarded(f))
@@ -1176,12 +976,8 @@ if (input.skipComments) {
   closingSkipped = 'run by the caller'
 } else if (stopReason !== 'converged') {
   closingSkipped = 'simplification never converged'
-} else if (!commitResult) {
-  closingSkipped = 'the commit agent died, so the tree may be dirty'
-} else if (commit.committed && !head) {
-  closingSkipped = 'the commit agent reported no valid HEAD sha, so the tree may be dirty'
-} else if (commitResult.clean !== true) {
-  closingSkipped = 'the commit agent did not report a clean tree'
+} else if (!commit.clean) {
+  closingSkipped = `the run's commit left the tree dirty (${commit.reason})`
 } else if (commentFiles.length) {
   phase('Comments')
   const closingBase = openingComments?.head || BASE
@@ -1195,8 +991,7 @@ if (input.skipComments) {
 const edited = allChanges.length > 0 || seedChanges.length > 0 || globalSeen.size > 1
 const editedSinceStart = edited || openingFiles.length > 0
 const editPossible = stopReason === 'hash-unavailable'
-const verificationLost = (s) => s === 'baseline-failed' || s === 'fixup-died'
-const unverified = verificationLost(simplifyVerification)
+const unverified = ['fixup-died', 'unverified'].includes(simplifyVerification)
 const noCheck = simplifyVerification === 'not-configured' && (editedSinceStart || editPossible)
 
 const reportLines = []
@@ -1215,7 +1010,7 @@ if (stopReason === 'all-batches-abandoned-after-progress') {
 }
 function unsettled(phaseName, reason, changed) {
   if (reason === 'max-iterations') say(`The ${phaseName} phase did not settle within ${MAX_ROUNDS} rounds; the summary covers the work done so far.`)
-  else if (reason === 'hash-unavailable') say(`The hash agent could not return a hash during the ${phaseName} phase, so its convergence could not be confirmed; the summary covers the work done so far.`)
+  else if (reason === 'hash-unavailable') say(`The tree could not be hashed during the ${phaseName} phase, so its convergence could not be confirmed; the summary covers the work done so far.`)
   else return
   if (changed) say('The tree was edited.')
   else if (reason === 'max-iterations') say('Nothing was recorded as changed, and the final state could not be confirmed.')
@@ -1224,12 +1019,9 @@ function unsettled(phaseName, reason, changed) {
 unsettled('simplify', stopReason, edited)
 if (!input.skipComments && closingSkipped && commentFiles.length) say(`The closing comment pass did not run: ${closingSkipped}, so the comments the appliers wrote are still in the tree.`)
 if (closingError) say(`The closing comment pass failed (${closingError}), so the comments the appliers wrote may still be in the tree.`)
-if (closingComments?.commit?.reason === 'the commit agent died') say('The closing comment pass\'s commit agent died, so its comment deletions may sit uncommitted in the working tree.', true)
-else if (closingComments?.commit && closingComments.commit.clean !== true) say('The closing comment pass\'s commit agent did not report a clean tree, so its comment deletions may sit uncommitted in the working tree.', true)
-else if (closingComments?.commit?.committed && !closingComments.head) say('The closing comment pass\'s commit agent reported no valid HEAD sha, so the reported head may predate its commit.')
+if (closingComments?.commit && !closingComments.commit.clean) say(`The closing comment pass left its deletions uncommitted in the working tree: ${closingComments.commit.reason}.`, true)
 if (seedFailed.length) say(`${seedFailed.length} seed(s) were never applied, because their judge or applier died or the applier skipped them; they are listed under \`seeds.failed\`.`)
-if (!commit.committed && commit.reason === 'the commit agent died' && (edited || fixEdited || editPossible)) say('The commit agent died, so the run\'s changes sit uncommitted in the working tree.', true)
-else if (commitResult && !commit.clean) say('The commit agent did not report a clean tree, so some of the run\'s changes may sit uncommitted in the working tree.', true)
+if (!commit.clean) say(`Some of the run's changes may sit uncommitted in the working tree: ${commit.reason}.`, true)
 if (unanalyzedFiles.length) {
   say(`These files were never analysed because their batch's agents kept dying or were skipped${stopReason.startsWith('all-batches-abandoned') ? '' : ', so the rest of the scope could still converge'}: ${paths(unanalyzedFiles)}.`)
 }
@@ -1243,8 +1035,8 @@ if (unverified) {
   if (editedSinceStart) say('The project was edited without verification.', true)
   else if (editPossible) say('An edit cannot be ruled out and was not verified.', true)
 }
-if (baseline && (!baseline.passed || baseline.failures.length > 0)) {
-  say('The project\'s check was already failing before the run; those failures were left alone and are still there, so no new failure means only that the run caused none. The project does not pass its check.')
+if (preexistingFailures.length) {
+  say(`The project's check already failed before the run, and still does; the run left those failures alone: ${preexistingFailures.map(f => `${f.file}: ${f.message}`).join('; ')}.`)
 }
 if (noCheck) {
   say('No check command could be found for this project, so the absence of check failures means nothing: verify every change the run made, including any it already committed, before relying on or pushing them.', true)

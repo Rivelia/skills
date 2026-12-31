@@ -1,14 +1,14 @@
 export const meta = {
   name: 'adversarial-review',
-  description: 'Adversarial code review over a scope: finders per dimension, dedup at intake, two skeptics per finding, root-cause clustering, implementers that commit their own fix',
+  description: 'Adversarial code review over a scope: a finder per dimension, dedup at intake, skeptics, root-cause clusters, implementers that commit their own fixes',
   phases: [
-    { title: 'Find', detail: 'one finder per dimension: Opus at medium effort for production code, Sonnet at high effort for a dimension with production=false', model: 'opus' },
-    { title: 'Dedup', detail: 'Sonnet intake check against the registered findings in the same file, serialized per file', model: 'sonnet' },
-    { title: 'Verify', detail: 'Sonnet materiality skeptic, then Sonnet technical skeptic; their verdicts gate the finding and grade the report, never what the implementer reads', model: 'sonnet' },
-    { title: 'Cluster', detail: 'group confirmed findings by root cause', model: 'opus' },
-    { title: 'Implement', detail: 'one implementer per cluster (the session model unless args.implementerModel overrides), strictly sequential, commits its own fix' },
-    { title: 'Cover', detail: 'Opus check whether a cluster fix also closes its siblings, all of a cluster\'s siblings at once', model: 'opus' },
-    { title: 'Cleanup', detail: 'Sonnet tree restore after every implementer, also listing the commits made by one that died or reported no commit sha', model: 'sonnet' },
+    { title: 'Find', detail: 'one finder per dimension: Opus, or Sonnet for a dimension with no production code', model: 'opus' },
+    { title: 'Dedup', detail: 'Sonnet checks a new finding against those registered in its file', model: 'sonnet' },
+    { title: 'Verify', detail: 'a Sonnet materiality skeptic, then a technical one for medium and above', model: 'sonnet' },
+    { title: 'Cluster', detail: 'Opus groups confirmed findings by root cause when one is medium or higher', model: 'opus' },
+    { title: 'Implement', detail: 'one implementer per medium-or-higher cluster, then one per six low and nit findings; sequential, a commit per fix' },
+    { title: 'Cover', detail: 'Opus checks whether a fix also closes its medium-or-higher siblings', model: 'opus' },
+    { title: 'Cleanup', detail: 'after every implementer, its commits are listed and whatever it left uncommitted is discarded' },
   ],
 }
 
@@ -34,6 +34,9 @@ for (const d of input.dimensions) {
   if (d.production !== undefined && typeof d.production !== 'boolean') {
     throw new Error(`args.dimensions: production is a boolean when given (offending: ${JSON.stringify(d)})`)
   }
+  if (d.since !== undefined && !/^[0-9a-f]{7,64}$/.test(d.since)) {
+    throw new Error(`args.dimensions: since is the hex commit whose later changes the finder reads, when given (offending: ${JSON.stringify(d)})`)
+  }
 }
 if (typeof input.context !== 'string' || !input.context.trim()) {
   throw new Error('args.context: a string describing the project (stack, agent docs to quote, commit convention) is required')
@@ -55,24 +58,23 @@ if (input.authorEnd !== undefined && (typeof input.authorEnd !== 'string' || !/^
 }
 
 const ROOT = input.root
-const shellQuote = (s) => `'${s.replace(/'/g, `'\\''`)}'`
-const GIT = `git -C ${shellQuote(ROOT)}`
-const REPO = `Repository: ${ROOT}.`
 const BASE = input.base || null
 const DIMENSIONS = input.dimensions
 const LOOP_FIELDS = input.loopFields === true
 const CHECKS = input.checks ? input.checks.trim() : null
-const INTENT = typeof input.intent === 'string' && input.intent.trim() ? input.intent.trim() : null
+const INTENT = input.intent ? input.intent.trim() : null
 const AUTHOR_END = input.authorEnd || null
 const IMPLEMENTER_MODEL = input.implementerModel ? input.implementerModel.trim() : null
+const MINOR_BATCH = 6
+
+const rank = (severity) => SEVERITIES.indexOf(severity)
+const isMinor = (e) => rank(e.finalSeverity) < rank('medium')
 
 const finderOpts = (d) => (d.production === false ? { model: 'sonnet', effort: 'high' } : { model: 'opus', effort: 'medium' })
 const DEDUP_OPTS = { model: 'sonnet', effort: 'medium' }
 const CLUSTER_OPTS = { model: 'opus', effort: 'medium' }
 const SIBLING_OPTS = { model: 'opus', effort: 'high' }
-const CLEANUP_OPTS = { model: 'sonnet', effort: 'low' }
-const HEAD_OPTS = { model: 'haiku', effort: 'low' }
-const skepticOpts = (...severities) => ({ model: 'sonnet', effort: severities.every((s) => s === 'nit') ? 'medium' : 'high' })
+const skepticOpts = (severity) => ({ model: 'sonnet', effort: severity === 'nit' ? 'medium' : 'high' })
 const implementerOpts = (severity) => ({ ...(IMPLEMENTER_MODEL ? { model: IMPLEMENTER_MODEL } : {}), effort: { nit: 'low', low: 'medium' }[severity] ?? 'high' })
 
 const SCOPE_LABEL = {
@@ -80,78 +82,65 @@ const SCOPE_LABEL = {
   branch: 'the branch diff',
   unpushed: 'the unpushed work',
   since: `the work since ${BASE}`,
-  codebase: 'the entire codebase',
+  codebase: 'the entire codebase, every tracked file; there is no base commit',
 }
 
-function scopeText() {
-  if (input.scope === 'codebase') {
-    return `Review scope: ${SCOPE_LABEL.codebase}, every tracked file. There is no base commit.`
-  }
-  return `Review scope: ${SCOPE_LABEL[input.scope]}, i.e. the tree against base commit ${BASE}. Read a file's hunks with \`git --literal-pathspecs diff ${BASE} -- <path>\` and the pre-change file with \`git show ${BASE}:<path>\`.`
-}
+const PROJECT = `Repository: ${ROOT}. Its paths may hold brackets, so pass \`--literal-pathspecs\` to git.
+${input.context.trim()}
+Review scope: ${SCOPE_LABEL[input.scope]}${BASE ? `, i.e. \`git diff ${BASE}\`` : ''}.`
+
+const READ_ONLY = 'Read-only: change neither the repository nor its git state. You may run existing tests, and scratch scripts in /tmp, which you delete when done.'
 
 function intentText() {
   const parts = []
-  if (INTENT) parts.push(`The author's note on what the diff deliberately does, verbatim:\n<<<\n${INTENT}\n>>>`)
+  if (INTENT) parts.push(`<<<\n${INTENT}\n>>>`)
   if (AUTHOR_END) {
     const end = AUTHOR_END.slice(0, 9)
-    const authored = AUTHOR_END.startsWith(BASE) || BASE.startsWith(AUTHOR_END)
+    parts.push(AUTHOR_END.startsWith(BASE) || BASE.startsWith(AUTHOR_END)
       ? 'The author made no commit in scope.'
-      : `The author's commits are ${BASE.slice(0, 9)}..${end}; their messages state what the diff deliberately does. Read them for the paths you work on, \`git --literal-pathspecs log --format='--- %h%n%B' ${BASE}..${end} -- <paths>\`, never for the whole range at once: it can hold hundreds of commits.`
-    parts.push(`${authored} Every commit after ${end} was made by this review or the loop that launched it (its comment passes and earlier rounds), not by the author, and carries none of the author's decisions. Never list those commits wholesale either; a commit you meet (in a blame, a file's log) is one of them when it is not ${end} itself, which is the author's, and \`git merge-base --is-ancestor ${end} <sha>\` succeeds.`)
+      : `The messages of ${BASE.slice(0, 9)}..${end} state what the diff deliberately does. Read them per path (\`git log ${BASE.slice(0, 9)}..${end} -- <paths>\`): the range may hold hundreds.`)
+    parts.push(`Every commit after ${end} was made by this review and carries none of the author's decisions.`)
   }
-  if (!parts.length) return ''
-  return `\nAuthor's intent for this diff.\n${parts.join('\n')}`
+  return parts.length ? `The author's intent:\n${parts.join('\n')}` : ''
 }
 
 const INTENT_TEXT = intentText()
 
 const DEAD_CODE = 'dead code (an unreachable branch, an unused export, an obsolete option)'
-const STALE_TERMINOLOGY = "stale terminology (a term the project's domain or agent docs mark as avoided, deprecated or replaced, on any surface: prompts, identifiers, comments, copy, docs, tests)"
-const INCOMPLETE_FIX = "when the author's intent says the diff fixes a failure, an instance of that failure left on a code path the diff changed is an incomplete fix, not a pre-existing condition: it counts as introduced, at the severity of the failure itself, not of the false claim"
-const UNPROMPTED_BEHAVIOUR = 'working autonomously, batching calls, summarising what it retrieves, retrying a weak search, asking specific questions'
-const NON_INFERABLE_CONTRACT = 'a format, a limit, a fact about the environment, what the tool accepts or returns'
-const HOLLOW_TEST = "recomputes the implementation's formula from the same constants, or asserts what a stub or hand-written mock returns"
+const STALE_TERMINOLOGY = "stale terminology (a term the project's docs mark as avoided or replaced, on any surface)"
+const INCOMPLETE_FIX = 'a failure the author set out to fix that survives on a path the diff changed counts as introduced, at the severity of the failure'
+const UNPROMPTED_BEHAVIOUR = 'batching calls, retrying a weak search'
+const NON_INFERABLE_CONTRACT = 'a format, a limit, a fact about the environment'
+const HOLLOW_TEST = "recomputes the implementation's formula or asserts what a stub returns"
 
-const PROJECT = `${REPO}
-${input.context.trim()}
-${scopeText()}`
-const PROJECT_INTENT = `${PROJECT}${INTENT_TEXT}`
-const SEVERITY_SCALE = `Severity scale: critical = data loss or corruption, a security breach, or a crash of the production process; high = wrong behaviour on a path users hit in normal use, a deadlock, hang or resource leak under normal load, a cost or quality regression on every request of an affected configuration (a cache miss, dropped context), or a security or tenancy gap; medium = wrong behaviour on an edge path, a real leak or race that is hard to hit, a convention violation the project's agent docs state explicitly, or a false statement in docs or comments a maintainer would act on; low = a demonstrably false statement shipped to users (UI copy, translations, docs, error messages), ${DEAD_CODE} or ${STALE_TERMINOLOGY}, a small robustness issue with no user-visible effect today, or a defect reachable only under an unusual setup (an uncommon platform or repository configuration, a name that collides by chance, an agent or process dying in a narrow window) unless it loses or corrupts data; nit = a cosmetic flaw that changes no behaviour and misleads no one: a typo or grammar slip (in copy, docs, comments, log text or an identifier) or a name that breaks the pattern of the names around it.`
-const CONTEXT = `${PROJECT_INTENT}\n${SEVERITY_SCALE}`
+const SEVERITY_SCALE = `Severity:
+- critical: data loss or corruption, a security breach, a production crash.
+- high: wrong behaviour in normal use; a hang or leak under normal load; a cost or quality regression on every request of a configuration (a cache miss, dropped context); a security or tenancy gap.
+- medium: wrong behaviour on an edge path; a hard-to-hit leak or race; a breach of a convention the agent docs state; a false doc or comment a maintainer would act on.
+- low: a false statement shipped to users; ${DEAD_CODE}; ${STALE_TERMINOLOGY}; a robustness gap with no effect today; a defect that needs an unusual setup (a rare platform, a chance collision, a process dying in a narrow window) and loses no data.
+- nit: a cosmetic flaw that misleads no one (a typo, a name that breaks the pattern of those around it).`
 
-const READ_ONLY = `You are READ-ONLY with respect to the repository: do not edit, create or delete files under ${ROOT}, and run no git command that changes state. Scratch files and scripts go in /tmp; you may run existing tests.`
-
-const DIMENSION_LIST = DIMENSIONS.map((d) => `- ${d.key}: ${d.title}`).join('\n')
+const JUDGING = [PROJECT, READ_ONLY, INTENT_TEXT, SEVERITY_SCALE].filter(Boolean).join('\n\n')
 
 const EXCLUSIONS = {
-  'design-decision': 'a fix that needs a behaviour or product choice the code, the finding and the author\'s intent do not settle',
+  'design-decision': "a behaviour or product choice that the code, the finding and the author's intent leave open",
   'new-infra': 'a new CI job or new infrastructure',
-  'public-api': 'an export or public signature changed with a consumer outside this repo, or a consumer the fix cannot update',
-  schema: 'the DB schema, a new migration, or a migration present at the base commit (every migration in a codebase review)',
+  'public-api': 'an export or public signature with a consumer outside this repo, or one the fix cannot update',
+  schema: 'the DB schema, a new migration, or a migration the base commit holds (any migration in a codebase review)',
   dependency: 'a dependency change',
-  'unnamed-file': 'a file you may not touch: you may touch the files the finding or the clustering named, the tests covering them, and the direct callers of the code you change',
+  'unnamed-file': 'a file other than those the findings name, their tests, and the direct callers of the code you change',
 }
 const EXCLUSION_KEYS = Object.keys(EXCLUSIONS)
-const EXCLUDED = `Never auto-applied:\n${EXCLUSION_KEYS.map((k) => `- ${k}: ${EXCLUSIONS[k]}`).join('\n')}`
 
 const REFUTE_GROUNDS = {
   'style-preference': 'a style preference no quotable rule states',
-  ...(input.scope === 'codebase' ? {} : { 'pre-existing': `a pre-existing condition the diff neither introduced nor worsened; but ${INCOMPLETE_FIX}` }),
-  'documented-tradeoff': 'a documented tradeoff that covers this specific regression (an ADR or doc accepting a related fallback does not excuse a new gap in a component that does implement the mechanism)',
-  'intended-removal': "a removal the author's intent states, as a named item or as the general rule the commit applies, when the finding names no surviving code path, user or doc that depends on the deleted thing; a commit made by an earlier round of this review shows none of the author's decisions",
-  'unprompted-behaviour': `a deleted prompt or tool-description instruction that restates behaviour a current model shows unprompted (${UNPROMPTED_BEHAVIOUR}); the loss is real only for a contract the model cannot infer (${NON_INFERABLE_CONTRACT})`,
-  'hollow-test': `a deleted test that could not fail on a plausible regression: one that ${HOLLOW_TEST}`,
+  ...(input.scope === 'codebase' ? {} : { 'pre-existing': `a condition the diff neither introduced nor worsened; but ${INCOMPLETE_FIX}` }),
+  'documented-tradeoff': 'a documented tradeoff covering this very regression, not merely a related one',
+  'intended-removal': "a removal the author's intent states, item by item or as a rule, when the finding names nothing that still depends on what was removed",
+  'unprompted-behaviour': `a deleted prompt instruction stating what a current model does unprompted (${UNPROMPTED_BEHAVIOUR}), not what it cannot infer (${NON_INFERABLE_CONTRACT})`,
+  'hollow-test': `a deleted test that ${HOLLOW_TEST}, so no plausible regression would fail it`,
 }
 const REFUTE_GROUND_KEYS = Object.keys(REFUTE_GROUNDS)
-
-function findingText(e, withFix = true) {
-  return `Finding #${e.id} [${e.severity}] ${e.title}\nLocation: ${e.file}:${e.line}\nDescription: ${e.description}\nEvidence: ${e.evidence}${withFix ? `\nSuggested fix: ${e.suggestedFix}` : ''}`
-}
-
-function briefText(e) {
-  return `Finding #${e.id} [${e.severity}] ${e.title}\nLocation: ${e.file}:${e.line}\nDescription: ${e.description}`
-}
 
 const FINDINGS_SCHEMA = {
   type: 'object',
@@ -161,12 +150,12 @@ const FINDINGS_SCHEMA = {
       items: {
         type: 'object',
         properties: {
-          title: { type: 'string', description: 'One line naming the defect.' },
-          file: { type: 'string', description: 'Repo-relative path of the root location.' },
-          line: { type: 'integer', description: 'Line in the current working-tree file.' },
+          title: { type: 'string', description: 'One line.' },
+          file: { type: 'string', description: 'Repo-relative.' },
+          line: { type: 'integer', description: 'In the current file.' },
           severity: { type: 'string', enum: SEVERITIES },
-          description: { type: 'string', description: 'The defect, the mechanism by which it fails, and the consequence. Concrete: name the code path and the input or timing that triggers it.' },
-          evidence: { type: 'string', description: 'What you read or ran that shows it (file:line references, command output).' },
+          description: { type: 'string', description: 'The mechanism, the input or timing that triggers it, and the consequence.' },
+          evidence: { type: 'string', description: 'What you read (file:line) or ran that shows it.' },
           suggestedFix: { type: 'string', description: 'The smallest change that closes it.' },
         },
         required: ['title', 'file', 'line', 'severity', 'description', 'evidence', 'suggestedFix'],
@@ -178,19 +167,16 @@ const FINDINGS_SCHEMA = {
 
 const DEDUP_SCHEMA = {
   type: 'object',
-  properties: {
-    duplicateOf: { type: ['integer', 'null'], description: 'The id of the registered finding that is the same defect, or null.' },
-    reason: { type: 'string' },
-  },
-  required: ['duplicateOf', 'reason'],
+  properties: { duplicateOf: { type: ['integer', 'null'], description: 'The id of the same defect, or null.' } },
+  required: ['duplicateOf'],
 }
 
 const MATERIALITY_SCHEMA = {
   type: 'object',
   properties: {
     verdict: { type: 'string', enum: ['refute', 'downgrade', 'upgrade', 'confirm'] },
-    ground: { type: 'string', enum: [...REFUTE_GROUND_KEYS, 'none'], description: 'For refute: the key of the ground it rests on. none for any other verdict.' },
-    severity: { type: 'string', enum: SEVERITIES, description: 'The severity you settle on: for downgrade or upgrade the new one, for confirm the finding\'s.' },
+    ground: { type: 'string', enum: [...REFUTE_GROUND_KEYS, 'none'], description: 'For refute; else none.' },
+    severity: { type: 'string', enum: SEVERITIES, description: 'The one you settle on.' },
     reason: { type: 'string' },
   },
   required: ['verdict', 'ground', 'severity', 'reason'],
@@ -200,7 +186,7 @@ const TECHNICAL_SCHEMA = {
   type: 'object',
   properties: {
     verdict: { type: 'string', enum: ['refute', 'confirm'] },
-    reason: { type: 'string', description: 'What you verified and how (code read, commands run).' },
+    reason: { type: 'string', description: 'What you read or ran.' },
   },
   required: ['verdict', 'reason'],
 }
@@ -214,7 +200,7 @@ const CLUSTER_SCHEMA = {
         type: 'object',
         properties: {
           leadId: { type: 'integer' },
-          memberIds: { type: 'array', items: { type: 'integer' }, description: 'All member ids including the lead.' },
+          memberIds: { type: 'array', items: { type: 'integer' }, description: 'The lead included.' },
           rootCause: { type: 'string' },
         },
         required: ['leadId', 'memberIds', 'rootCause'],
@@ -224,129 +210,104 @@ const CLUSTER_SCHEMA = {
   required: ['clusters'],
 }
 
-const IMPL_SCHEMA = {
-  type: 'object',
-  properties: {
-    outcome: { type: 'string', enum: ['applied', 'covered', 'not_applied', 'reverted'], description: 'applied: a fix is committed. covered: the defect can no longer occur in the current tree, nothing changed. not_applied: an excluded kind, nothing changed. reverted: you applied a fix, a check could not pass without going beyond the finding, and you undid your own hunks.' },
-    plan: { type: 'string', description: 'For not_applied or reverted: the smallest fix you identified, in enough detail for a maintainer to apply it by hand. Empty when outcome is applied or covered.' },
-    reason: { type: 'string', description: 'Why you did or did not apply it: applied / excluded kind (which, and what in the fix triggers it) / covered / which check could not pass.' },
-    excludedKind: { type: ['string', 'null'], enum: [...EXCLUSION_KEYS, null], description: 'For not_applied: the key of the excluded kind that applies; null for every other outcome.' },
-    files: { type: 'array', items: { type: 'string' }, description: 'Repo-relative paths you changed or created (empty unless outcome is applied).' },
-    committed: { type: 'boolean' },
-    commitSha: { type: ['string', 'null'] },
-    notes: { type: 'string', description: 'Anything beyond the finding that a more complete fix would need; empty when nothing.' },
-    head: { type: 'string', description: 'The full sha `git rev-parse HEAD` prints once you are done.' },
-    clean: { type: 'boolean', description: 'Whether your final `git status --porcelain --untracked-files=all` printed nothing.' },
-  },
-  required: ['outcome', 'plan', 'reason', 'excludedKind', 'files', 'committed', 'commitSha', 'notes', 'head', 'clean'],
+const IMPL_OUTCOMES = {
+  applied: 'fixed and committed',
+  covered: "the tree no longer has the defect, for instance after another finding's fix",
+  not_applied: 'the smallest fix is one of the kinds never applied',
+  reverted: 'a check could not pass within the finding, so you undid the change',
+}
+const UNVERIFIED_OUTCOMES = { ...IMPL_OUTCOMES, refuted: 'the code disproves the defect' }
+
+function implSchema(outcomes) {
+  return {
+    type: 'object',
+    properties: {
+      results: {
+        type: 'array',
+        description: 'One per finding to fix.',
+        items: {
+          type: 'object',
+          properties: {
+            id: { type: 'integer' },
+            outcome: { type: 'string', enum: Object.keys(outcomes), description: Object.entries(outcomes).map(([k, v]) => `${k}: ${v}`).join('. ') },
+            commitSha: { type: ['string', 'null'] },
+            reason: { type: 'string', description: 'Why this outcome, in a sentence or two.' },
+            excludedKind: { type: ['string', 'null'], enum: [...EXCLUSION_KEYS, null], description: 'For not_applied.' },
+            plan: { type: 'string', description: 'For not_applied or reverted: the smallest fix, in enough detail to apply by hand. Else empty.' },
+            notes: { type: 'string', description: 'What a fuller fix would add. Empty when nothing.' },
+          },
+          required: ['id', 'outcome', 'commitSha', 'reason', 'excludedKind', 'plan', 'notes'],
+        },
+      },
+    },
+    required: ['results'],
+  }
 }
 
 const SIBLING_SCHEMA = {
   type: 'object',
-  properties: {
-    covered: { type: 'boolean' },
-    reason: { type: 'string' },
-  },
+  properties: { covered: { type: 'boolean' }, reason: { type: 'string' } },
   required: ['covered', 'reason'],
 }
 
-const CLEANUP_SCHEMA = {
-  type: 'object',
-  properties: {
-    wasDirty: { type: 'boolean' },
-    reverted: { type: 'array', items: { type: 'string' }, description: 'Paths you restored or deleted.' },
-    leftDirty: { type: 'array', items: { type: 'string' }, description: 'Paths `git status --porcelain` still lists when you are done.' },
-  },
-  required: ['wasDirty', 'reverted', 'leftDirty'],
+function briefText(e) {
+  return `Finding #${e.id} [${e.severity}] ${e.title}\nLocation: ${e.file}:${e.line}\nDescription: ${e.description}`
 }
 
-const DEAD_IMPLEMENTER_CLEANUP_SCHEMA = {
-  type: 'object',
-  properties: {
-    ...CLEANUP_SCHEMA.properties,
-    commits: { type: 'array', items: { type: 'string' }, description: 'The shas the git log printed, newest first.' },
-    committedFiles: { type: 'array', items: { type: 'string' }, description: 'The paths the git diff --name-only printed.' },
-  },
-  required: [...CLEANUP_SCHEMA.required, 'commits', 'committedFiles'],
-}
-
-const HEAD_SCHEMA = {
-  type: 'object',
-  properties: { sha: { type: 'string' } },
-  required: ['sha'],
+function findingText(e, withFix = true) {
+  return `${briefText(e)}\nEvidence: ${e.evidence}${withFix ? `\nSuggested fix: ${e.suggestedFix}` : ''}`
 }
 
 function finderPrompt(d) {
-  const own = d.files.map((f) => `- ${f}${f.endsWith('/') ? ' (every file in scope under it)' : ''}`).join('\n')
-  const listDir = input.scope === 'codebase'
-    ? '`git --literal-pathspecs ls-files -- <dir>`'
-    : `\`git --literal-pathspecs diff --name-only ${BASE} -- <dir>\``
-  const preExisting = input.scope === 'codebase'
-    ? ''
-    : `\n- Only defects the diff introduced or worsened. But ${INCOMPLETE_FIX}.`
-  const others = DIMENSIONS.length > 1
-    ? `\n\nAll dimensions in this review (other finders own the others; stay on yours, but report a defect you can only see from your files even when its root lies in a file another dimension owns, and say so):\n${DIMENSION_LIST}`
-    : ''
-  return `${CONTEXT}
+  const reads = d.since
+    ? `the changes made to your files since ${d.since} (\`git diff ${d.since} HEAD -- <files>\`)`
+    : input.scope === 'codebase' ? 'your files in full' : 'every hunk of your files'
+  const others = DIMENSIONS.filter((o) => o !== d).map((o) => o.title)
+  return `${JUDGING}
 
-${READ_ONLY}
+You are a finder. Read ${reads} and report every defect the severity scale rates, nits and dead code included, once you have verified it. Test a claim when that is cheap (a script, a library's source, an existing test).
+- Report each defect once, at the line whose change fixes it.${input.scope === 'codebase' ? '' : `\n- Only what the diff introduced or worsened; but ${INCOMPLETE_FIX}.`}
+- Judge a change by what it breaks, not by the commit that carries it. A deletion is a defect only when you can name what still depends on it; a deleted prompt instruction, only when it stated what a model cannot infer (${NON_INFERABLE_CONTRACT}), not what it does unprompted (${UNPROMPTED_BEHAVIOUR}).
+- A false code comment counts only when acting on it would add or hide a bug.
+- A missing test is no defect. A deleted one is when the code it covered still exists, unless it ${HOLLOW_TEST}.
+- No style preference without a quotable rule, no speculative hardening.
+- An empty list is a valid answer.
 
-You are the specialized FINDER for the review dimension "${d.key}: ${d.title}".
-Your focus: ${d.focus}
-Files you own:
-${own}${d.files.some((f) => f.endsWith('/')) ? `\nList the files under a directory entry with ${listDir}.` : ''}${others}
-
-Method: ${input.scope === 'codebase' ? 'read every file you own in full' : 'read every hunk of every file you own'}. Where a claim can be tested cheaply (a regex, a library contract, a runtime behaviour), test it with a small script in /tmp, by reading the library sources in node_modules or the equivalent, or by running an existing test. Report only what you verified: fewer, verified findings are worth more than many speculative ones.
-
-Rules:
-- Report every defect the severity scale rates, dead code, stale terminology and violations of rules you can quote from the project's agent docs included.
-- Report each defect once, at its root location (the line whose change fixes it), even when several files you read expose it.${preExisting}
-- Judge a change by what it breaks, not by which commit carries it. A deletion is a defect only when you can name the code path, user or doc that still depends on what was deleted.
-- An instruction deleted from an LLM prompt or tool description is a defect only when the model, without it, breaks a contract it cannot infer (${NON_INFERABLE_CONTRACT}). Coaching a current model follows unprompted (${UNPROMPTED_BEHAVIOUR}) is not a defect to restore.
-- A demonstrably false statement in user-facing copy, docs or error messages is a finding regardless of audience size. A false statement in a code comment counts only when a maintainer acting on it would introduce a bug or miss one.
-- A missing test is not a finding. A deleted test is one only when it could fail on a plausible regression of code that still exists; a test that ${HOLLOW_TEST}, is not coverage.
-- Style preferences without a quotable rule and speculative hardening are not findings.
-- An empty findings list is a valid answer.`
+Your dimension: ${d.title}
+Focus: ${d.focus}
+Your files (\`dir/\` stands for every file in scope under it):
+${d.files.map((f) => `- ${f}`).join('\n')}${others.length ? `\n\nOther finders cover: ${others.join('; ')}. Stay on yours, but report a defect your files expose even when its root is in theirs.` : ''}`
 }
 
-function dedupPrompt(f, dim, candidates) {
-  const list = candidates.map((c) => `- id ${c.id}: "${c.title}" at ${c.file}:${c.line}\n  ${c.description}`).join('\n')
-  return `You are the DEDUP check of a code review. A new finding just arrived from finder "${dim}". Compare it with every registered finding in the same file below and say whether it is the same defect as one of them.
-Definition: two findings are the same defect when one change at one location fixes both. Findings that are merely related, in the same file, or share a theme are not the same defect. When in doubt, answer null (not a duplicate).
+function dedupPrompt(f, candidates) {
+  return `Is a new code-review finding the same defect as one already registered in ${f.file}? It is when one change at one location fixes both; related or nearby findings are not. In doubt, answer null.
 
-New finding:
-Title: ${f.title}
-Location: ${f.file}:${f.line}
-Description: ${f.description}
-Suggested fix: ${f.suggestedFix}
+Registered:
+${candidates.map((c) => `- id ${c.id}, line ${c.line}: ${c.title}\n  ${c.description}`).join('\n')}
 
-Registered findings in ${f.file}:
-${list}`
+New, line ${f.line}: ${f.title}
+${f.description}
+Suggested fix: ${f.suggestedFix}`
 }
 
 function materialityPrompt(e) {
-  return `${CONTEXT}
+  return `${JUDGING}
 
-${READ_ONLY}
+You are the materiality skeptic: attack whether the finding below matters, refuting when its substance is in doubt. Take its mechanism as described; whether that is real is checked later.
+- refute, on one of these grounds only:
+${REFUTE_GROUND_KEYS.map((k) => `  - ${k}: ${REFUTE_GROUNDS[k]}`).join('\n')}
+- downgrade: it matters, but less than claimed; an inflated severity never refutes. Rarity counts only when you can quote the config, seed data, docs or callers that show it.
+- upgrade: its consequence sits in a higher tier.
+- confirm: it matters as rated. That a change exceeds its commit's stated scope is no reason to confirm: judge what it breaks.
 
-You are the MATERIALITY skeptic in an adversarial code review. Your job is to attack whether this finding matters, refuting by default when uncertain about its substance.
+Downgrade these if you must, but never refute them:
+- a false statement shipped to users, however few read it;
+- dead code and stale terminology, which spread. A vocabulary rule covers every surface its doc does not exempt by name, and other code using the term widens the finding;
+- a cosmetic flaw, which is a nit.
 
-${findingText(e, false)}
+Quote the code or doc your verdict rests on.
 
-Your verdict is four-way:
-- refute: the finding's substance fails. Valid grounds, and no others:
-${REFUTE_GROUND_KEYS.map((k) => `  - ${k}: ${REFUTE_GROUNDS[k]}`).join(';\n')}.
-  A change lying outside its commit's stated scope is not a ground to confirm; judge it by what it breaks.
-- downgrade: the mechanism is real but the impact is overstated. Severity inflation alone is not a kill ground: downgrade and confirm. Lower a finding to the tier its rarity puts it in only when you quote the config, seed data, docs or callers that show that rarity; without that evidence, keep the finding's severity. Data loss or corruption keeps its tier however rare.
-- upgrade: the mechanism is as described and its consequence sits in a higher tier of the severity scale than the finding claims.
-- confirm: the finding is material at its stated severity.
-
-Carve-outs, where you may downgrade (e.g. to low) but must not refute:
-- A demonstrably false statement shipped to users (UI copy, translations, user-facing docs, error messages) is material by definition, however small its audience. "Nothing consumes it" and "no decision depends on it" are not valid kill grounds for factual incorrectness.
-- ${DEAD_CODE[0].toUpperCase()}${DEAD_CODE.slice(1)} and ${STALE_TERMINOLOGY} are material by definition: stale code misleads the next reader and spreads. A vocabulary rule applies to every surface in the repository unless the doc exempts that surface by name; do not narrow its scope by inference. "No user can see the mismatch", "the surrounding text already pins the correct term" and "other shipped code uses the same term" are not valid kill grounds; the last one widens the finding rather than refuting it.
-- A cosmetic flaw the severity scale rates nit is material at nit: downgrade a cosmetic-only finding to nit rather than refute it.
-
-Do not judge technical truth here (a later skeptic does); assume the mechanism is as described and ask whether it matters. Quote the code or doc your verdict rests on.`
+${findingText(e, false)}`
 }
 
 function technicalPrompt(e) {
@@ -354,17 +315,15 @@ function technicalPrompt(e) {
 
 ${READ_ONLY}
 
-You are the TECHNICAL skeptic in an adversarial code review. Your job is to attack whether this finding is technically true, refuting by default when uncertain whether the failure mechanism is real at all. A materiality skeptic already confirmed it matters, and that judgement is not yours to redo: whether the impact is worth a fix, what the author intended, how a project rule or convention reads, and whether the condition predates the diff are never grounds to refute here.
+You are the technical skeptic: attack whether the failure mechanism below is real, refuting when in doubt. That it matters is settled: impact, intent, conventions and whether it predates the diff are no grounds here.
 
-${findingText(e, false)}
+Read the code path yourself rather than trust the evidence given, and the library's source when the claim rests on it. Try to build the input or sequence that triggers it. An experiment counts only under the conditions the finding names (runtime, version, platform, configuration, timing); short of those, the code decides.
+- refute: the mechanism does not exist, the code already handles it, or nothing can trigger it.
+- confirm: the defect is real where the finding says, even with a detail wrong.
 
-Do not take the finder's evidence on trust: read the code along the path the finding names yourself, and the library sources when the claim depends on their behaviour. Try to construct the concrete input or sequence. An experiment counts only when it ran under the conditions the finding names (its runtime, version, platform, configuration or timing); one that could not reproduce them is no evidence either way, and the code decides.
+Quote the code your verdict rests on.
 
-Your verdict is two-way:
-- refute: the mechanism does not exist, or the code already handles it, or the trigger cannot occur.
-- confirm: the defect is real at the location the finding names, even when a detail of it is wrong (bad arithmetic, misattributed cause, overstated scenario).
-
-Quote the code your verdict rests on.`
+${findingText(e, false)}`
 }
 
 function clusterPrompt(confirmed) {
@@ -372,73 +331,100 @@ function clusterPrompt(confirmed) {
 
 ${READ_ONLY}
 
-You are the ROOT-CAUSE CLUSTERING agent. Group the confirmed findings below by root cause and name a lead finding per cluster. Findings in different files belong to one cluster when a single change fixes them all (a cap change and the viewers it silently truncates; a missing predicate and the endpoints that rely on it). Findings that merely share a file, a theme or a subsystem are separate clusters. When unsure, keep them separate: one implementer handles a whole cluster, and a wrong merge makes it fix things the lead finding does not name.
+Group the confirmed findings below by root cause: one cluster when a single change fixes them all, across files if need be (a cap and the viewers it truncates, a missing predicate and the endpoints relying on it). Sharing a file, a theme or a subsystem is not enough; in doubt keep them apart, since one implementer takes a whole cluster. Its lead is the finding located where that change goes, the most severe if several are.
 
-The lead of a cluster is the finding whose location is where the single change goes, preferring the highest severity when several qualify.
-
-Confirmed findings:
 ${confirmed.map(briefText).join('\n\n')}`
 }
 
-const priorFixes = []
+const CHECKS_TEXT = CHECKS
+  ? `Before each commit, run the checks that cover what you touched:\n${CHECKS}\nFix what they flag within the finding; when a check cannot pass that way, undo your change and answer reverted.`
+  : 'No check command is known: verify by reading the callers and running the tests that cover what you touched.'
 
-function checksText() {
-  if (CHECKS) {
-    return `Then run the project checks relevant to what you touched:\n${CHECKS}\nFix what they flag without going beyond the finding. A check you cannot make pass that way means you undo your own hunks (\`git --literal-pathspecs checkout HEAD -- <file>\`, deleting files you created) and return outcome=reverted.`
-  }
-  return 'No check command is known for this project. Verify your change by reading it against its callers and by running the existing tests that cover the files you touched, if any.'
+function implementerPrompt(findings, siblings) {
+  const several = findings.length > 1
+  return `${[PROJECT, INTENT_TEXT].filter(Boolean).join('\n\n')}
+
+You are the implementer. Close ${several ? 'each finding' : 'the finding'} below with the smallest change that does: nobody reviews it after you, and the maintainer sends back anything bigger.
+
+Never applied, whatever the finding:
+${EXCLUSION_KEYS.map((k) => `- ${k}: ${EXCLUSIONS[k]}`).join('\n')}
+Size alone is no reason to refuse.
+
+- Leave a fuller fix, or the same defect in a component the finding does not name, to \`notes\`.
+- When a comment or doc warns about a defect in the code, fix the code.
+- A test adds nothing to production code (no test-only parameter, seam or export), never asserts a bug that is still there and never reads source as text.
+- Write no comments: reshape code that needs one.
+
+${CHECKS_TEXT}
+
+Commit ${several ? 'each fix by itself before starting the next' : 'the fix'}, staging only its files, in the project's commit convention, with no attribution lines or trailers. What you leave uncommitted is discarded.
+${findings.every(isMinor) ? `\nNobody has checked that ${several ? 'these defects are' : 'this defect is'} real: when the code disproves ${several ? 'one' : 'it'}, change nothing and answer refuted, quoting that code.\n` : ''}
+${findings.map((e) => findingText(e)).join('\n\n')}${siblings.length ? `\n\nThe same change should also close these, which share its root cause:\n\n${siblings.map((s) => findingText(s)).join('\n\n')}` : ''}`
 }
 
-function implementerPrompt(e, siblings) {
-  const sibText = siblings.length
-    ? `\nThis finding leads a cluster; the single change that fixes it should also fix these siblings (the clustering attached their files to your allowed set):\n${siblings.map((s) => findingText(s)).join('\n\n')}\n`
-    : ''
-  return `${PROJECT_INTENT}
-
-You are the IMPLEMENTER for one confirmed finding. Nobody reviews your change after you: you are the last line. Judge your own diff the way the maintainer reviewing the merge request would; they send back anything bigger than the finding.
-
-The tree was clean when you started: everything in it is committed.
-
-${findingText(e)}
-${sibText}
-Plan your own fix: decide the smallest change that closes the finding, then check that change against the excluded kinds:
-${EXCLUDED}
-
-Minimal is relative to the finding, not to any larger plan: when a more complete fix exists beyond the finding, close the finding and describe the rest in notes. Never extend a fix to a sibling component the finding did not name (that is a new finding). Follow the project's agent docs for any code or test you write; a test must never add complexity to production code (no test-only parameters, seams or exports), never assert a still-present bug, and never read source as text. When a comment, doc or tool description warns about a defect in code, fix the code, not the warning. Write no comments. When code needs one to be understood, reshape the code instead.
-
-Size alone is never a reason to refuse.
-
-Make the change. ${checksText()}
-
-Commit rule: commit the fix yourself: \`git --literal-pathspecs add -A -- <exactly your files>\`, then \`git commit\` with a message in the project's commit convention, with no attribution lines or trailers.
-
-Nothing of yours may remain in the tree after not_applied, covered or reverted.`
-}
-
-function siblingPrompt(s, lead, fix) {
-  const where = fix.commits.length > 1
-    ? `commits ${fix.commits.join(', ')}; inspect each with \`git show <sha>\``
-    : `commit ${fix.sha}; inspect it with \`git show ${fix.sha}\``
+function siblingPrompt(s, lead) {
   return `${PROJECT}
 
 ${READ_ONLY}
 
-You are checking a cluster SIBLING. The clustering agent said one change fixes both finding #${lead.id} and the sibling below. The fix for #${lead.id} has been applied (${where}).
+Two findings were judged to share a root cause. The first was fixed in ${lead.commits.join(', ')}. Read that fix and answer covered=true only when the defect the second describes can no longer occur.
 
-Lead finding:
+Fixed:
 ${briefText(lead)}
 
-Sibling finding to check:
-${findingText(s, false)}
-
-Answer covered=true only if the defect the sibling describes can no longer occur after the fix.`
+To check:
+${findingText(s, false)}`
 }
 
-function cleanupPrompt(why, since) {
-  const commits = since
-    ? ` Then list what it committed: run \`${GIT} log --format=%H ${since}..HEAD\` and \`${GIT} -c core.quotePath=false diff --name-only ${since} HEAD\`.`
-    : ''
-  return `Repository: ${ROOT}. The tree was clean before ${why} started, so anything uncommitted right now is its leftover and must be restored. Run \`${GIT} -c core.quotePath=false status --porcelain --untracked-files=all\`. For every listed path: unstage it with \`${GIT} --literal-pathspecs reset -q -- <path>\`, then run \`${GIT} --literal-pathspecs checkout -- <path>\` if HEAD tracks it (\`${GIT} cat-file -e HEAD:<path>\` succeeds), delete it otherwise.${commits} Do nothing else.`
+const AGENT_LIMIT_ERRORS = ['WorkflowAgentCapError', 'WorkflowBudgetExceededError']
+
+async function run(prompt, opts) {
+  try {
+    return await agent(prompt, opts)
+  } catch (err) {
+    if (err && AGENT_LIMIT_ERRORS.includes(err.name)) throw err
+    return null
+  }
+}
+
+const shellQuote = (s) => `'${s.replace(/'/g, `'\\''`)}'`
+
+const RELAY_SCHEMA = {
+  type: 'object',
+  properties: { output: { type: 'string', description: 'Everything the command printed, verbatim.' } },
+  required: ['output'],
+}
+
+let directShell
+
+function parseShell(text) {
+  const lines = String(text || '').split('\n').map((l) => l.replace(/\r$/, ''))
+  const at = lines.findLastIndex((l) => /^\s*::exit:: \d+\s*$/.test(l))
+  return at < 0 ? null : { code: Number(lines[at].match(/\d+/)[0]), out: lines.slice(0, at).join('\n').replace(/\n$/, '') }
+}
+
+async function runDirectly(command) {
+  try {
+    return parseShell(await codemode.OutpostExec({ command, description: 'Workflow step', timeoutSeconds: 600 }))
+  } catch {
+    return null
+  }
+}
+
+const hasDirectShell = () => (directShell ??= (async () => typeof codemode !== 'undefined' && (await runDirectly(`cd ${shellQuote(ROOT)}; echo "::exit:: $?"`))?.code === 0)())
+
+// Runs a command from ROOT: by itself in Vulcain, whose scripts can reach the
+// machine's shell, through a Haiku agent elsewhere or when that fails.
+async function sh(cmd, label, phaseName) {
+  const command = `( cd ${shellQuote(ROOT)} && {\n${cmd}\n} ) 2>&1; printf '\\n::exit:: %s\\n' "$?"`
+  const direct = (await hasDirectShell()) ? await runDirectly(command) : null
+  if (direct) return direct
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    const r = await run(`You are a helper of a workflow the user launched on ${ROOT}, whose script cannot run commands itself. Run exactly this command, once, and do nothing else:\n\n${command}`, { label: `${label}.${attempt}`, phase: phaseName, schema: RELAY_SCHEMA, model: 'haiku', effort: 'low' })
+    const relayed = r && parseShell(r.output)
+    if (relayed) return relayed
+  }
+  return null
 }
 
 const registry = []
@@ -460,24 +446,14 @@ function serializedPerKey() {
 
 const dedupPerFile = serializedPerKey()
 
-function byId(id) {
-  return registry.find((e) => e.id === id)
-}
-
-const AGENT_LIMIT_ERRORS = ['WorkflowAgentCapError', 'WorkflowBudgetExceededError']
-
-async function run(prompt, opts) {
-  try {
-    return await agent(prompt, opts)
-  } catch (err) {
-    if (err && AGENT_LIMIT_ERRORS.includes(err.name)) throw err
-    return null
-  }
-}
-
 function settledSeverity(mat, current) {
   const moves = mat.verdict === 'downgrade' || mat.verdict === 'upgrade'
   return moves && SEVERITIES.includes(mat.severity) ? mat.severity : current
+}
+
+function refute(e, by, reason, ground = null) {
+  Object.assign(e, { status: 'refuted', refutedBy: by, refuteReason: reason, refuteGround: ground })
+  log(`#${e.id} refuted (${by})`)
 }
 
 async function verify(e) {
@@ -488,27 +464,21 @@ async function verify(e) {
     return
   }
   if (mat.verdict === 'refute') {
-    e.status = 'refuted'
-    e.refutedBy = 'materiality'
-    e.refuteGround = REFUTE_GROUND_KEYS.includes(mat.ground) ? mat.ground : null
-    e.refuteReason = mat.reason
-    log(`#${e.id} refuted on materiality`)
+    refute(e, 'materiality', mat.reason, REFUTE_GROUND_KEYS.includes(mat.ground) ? mat.ground : null)
     return
   }
   e.finalSeverity = settledSeverity(mat, e.severity)
-
-  const tech = await run(technicalPrompt(e), { label: `technical #${e.id}`, phase: 'Verify', schema: TECHNICAL_SCHEMA, ...skepticOpts(e.severity, e.finalSeverity) })
-  if (!tech) {
-    e.status = 'agent_failed'
-    e.failedAt = 'technical skeptic'
-    return
-  }
-  if (tech.verdict === 'refute') {
-    e.status = 'refuted'
-    e.refutedBy = 'technical'
-    e.refuteReason = tech.reason
-    log(`#${e.id} refuted on technical truth`)
-    return
+  if (!isMinor(e)) {
+    const tech = await run(technicalPrompt(e), { label: `technical #${e.id}`, phase: 'Verify', schema: TECHNICAL_SCHEMA, ...skepticOpts(e.finalSeverity) })
+    if (!tech) {
+      e.status = 'agent_failed'
+      e.failedAt = 'technical skeptic'
+      return
+    }
+    if (tech.verdict === 'refute') {
+      refute(e, 'technical', tech.reason)
+      return
+    }
   }
   e.status = 'confirmed'
   log(`#${e.id} confirmed at ${e.finalSeverity}`)
@@ -516,15 +486,14 @@ async function verify(e) {
 
 function registerAndVerify(f, dim) {
   return dedupPerFile.run(f.file, async () => {
-    let dupOf = null
     const sameFile = registry.filter((c) => c.file === f.file)
-    if (sameFile.length > 0) {
-      const d = await run(dedupPrompt(f, dim, sameFile), { label: `dedup: ${f.title.slice(0, 50)}`, phase: 'Dedup', schema: DEDUP_SCHEMA, ...DEDUP_OPTS })
-      if (d && d.duplicateOf !== null && sameFile.some((c) => c.id === d.duplicateOf)) dupOf = d.duplicateOf
-    }
-    if (dupOf !== null) {
-      byId(dupOf).alsoReportedBy.push(dim)
-      log(`dedup: "${f.title}" (${dim}) attached to #${dupOf}`)
+    const d = sameFile.length
+      ? await run(dedupPrompt(f, sameFile), { label: `dedup: ${f.title.slice(0, 50)}`, phase: 'Dedup', schema: DEDUP_SCHEMA, ...DEDUP_OPTS })
+      : null
+    const original = d && sameFile.find((c) => c.id === d.duplicateOf)
+    if (original) {
+      original.alsoReportedBy.push(dim)
+      log(`dedup: "${f.title}" (${dim}) attached to #${original.id}`)
       return
     }
     const entry = {
@@ -567,151 +536,182 @@ await Promise.all(verifications)
 const confirmed = registry.filter((e) => e.status === 'confirmed')
 log(`verification done: ${registry.length} registered, ${confirmed.length} confirmed, ${registry.filter((e) => e.status === 'refuted').length} refuted, ${registry.filter((e) => e.status === 'agent_failed').length} agent-failed`)
 
-const clusters = []
-if (confirmed.length === 1) {
-  clusters.push({ leadId: confirmed[0].id, memberIds: [confirmed[0].id], rootCause: '(single finding)' })
-} else if (confirmed.length > 1) {
+async function clustersOf(findings) {
+  const alone = (e) => ({ lead: e, siblings: [] })
+  if (findings.length < 2 || findings.every(isMinor)) return findings.map(alone)
   phase('Cluster')
-  const c = await run(clusterPrompt(confirmed), { label: 'root-cause clustering', phase: 'Cluster', schema: CLUSTER_SCHEMA, ...CLUSTER_OPTS })
-  const confirmedIds = new Set(confirmed.map((e) => e.id))
-  const assigned = new Set()
-  if (c) {
-    for (const cl of c.clusters) {
-      const members = [...new Set([cl.leadId, ...cl.memberIds])].filter((id) => confirmedIds.has(id) && !assigned.has(id))
-      if (members.length === 0) continue
-      const leadId = members.includes(cl.leadId) ? cl.leadId : members[0]
-      members.forEach((id) => assigned.add(id))
-      clusters.push({ leadId, memberIds: members, rootCause: cl.rootCause })
-    }
-  } else {
-    log('clustering agent failed; every confirmed finding becomes its own cluster')
+  const c = await run(clusterPrompt(findings), { label: 'root-cause clustering', phase: 'Cluster', schema: CLUSTER_SCHEMA, ...CLUSTER_OPTS })
+  if (!c) log('clustering agent failed; every confirmed finding becomes its own cluster')
+  const left = new Map(findings.map((e) => [e.id, e]))
+  const clusters = []
+  for (const cl of c ? c.clusters : []) {
+    const members = [...new Set([cl.leadId, ...cl.memberIds])].map((id) => left.get(id)).filter(Boolean)
+    if (!members.length) continue
+    for (const e of members) left.delete(e.id)
+    clusters.push({ lead: members[0], siblings: members.slice(1) })
   }
-  for (const e of confirmed) {
-    if (!assigned.has(e.id)) {
-      assigned.add(e.id)
-      clusters.push({ leadId: e.id, memberIds: [e.id], rootCause: '(singleton)' })
-    }
-  }
-  log(`${clusters.length} cluster(s): ${clusters.map((cl) => `#${cl.leadId}{${cl.memberIds.join(',')}}`).join(' ')}`)
+  clusters.push(...[...left.values()].map(alone))
+  log(`${clusters.length} cluster(s): ${clusters.map((cl) => `#${[cl.lead, ...cl.siblings].map((e) => e.id).join('+')}`).join(' ')}`)
+  return clusters
 }
-const sevRank = (e) => SEVERITIES.indexOf(e.severity)
-clusters.sort((a, b) => sevRank(byId(b.leadId)) - sevRank(byId(a.leadId)))
 
 const possiblyDirty = new Set()
-let implementerStart = null
+const UNREAD_TREE = '(cleanup failed: run git status)'
+let committedUpTo = null
 
-async function cleanup(why, since = null) {
-  const schema = since ? DEAD_IMPLEMENTER_CLEANUP_SCHEMA : CLEANUP_SCHEMA
-  const r = await run(cleanupPrompt(why, since), { label: `cleanup after ${why}`, phase: 'Cleanup', schema, ...CLEANUP_OPTS })
-  if (!r) {
+// Lists what an implementer committed and discards what it left behind: the
+// tree was clean when it started.
+async function settleTree(why) {
+  const status = 'git -c core.quotePath=false status --porcelain --untracked-files=all'
+  const commits = committedUpTo ? `\ngit -c core.quotePath=false log --reverse --no-renames --format='commit %H' --name-only ${committedUpTo}..HEAD | sed '/^$/d; /^commit /!s/^/file /'` : ''
+  const r = await sh(`before=$(${status})
+[ -z "$before" ] || { git reset -q --hard HEAD; git clean -fdq; echo "$before" | head -n 50 | sed 's/^/dirty /'; ${status} | head -n 50 | sed 's/^/left /'; }${commits}
+git rev-parse --verify --quiet HEAD | sed 's/^/head /'`, `cleanup after ${why}`, 'Cleanup')
+  const lines = r ? r.out.split('\n') : []
+  const after = (word) => lines.filter((l) => l.startsWith(`${word} `)).map((l) => l.slice(word.length + 1))
+  const head = after('head')[0]
+  if (!head) {
     log(`cleanup after ${why} failed; the tree may hold stray hunks`)
-    possiblyDirty.add('(cleanup agent failed: run git status)')
-    return null
+    possiblyDirty.add(UNREAD_TREE)
+    return { commits: null, discarded: [] }
   }
-  if (r.wasDirty) log(`cleanup after ${why}: restored ${r.reverted.join(', ') || 'nothing'}`)
-  for (const f of r.leftDirty) possiblyDirty.add(f)
-  return r
+  for (const l of after('left')) possiblyDirty.add(l.slice(3))
+  const known = Boolean(committedUpTo)
+  committedUpTo = head
+  const made = []
+  for (const l of lines) {
+    if (l.startsWith('commit ')) made.push({ sha: l.slice(7), files: [] })
+    else if (l.startsWith('file ') && made.length) made[made.length - 1].files.push(l.slice(5))
+  }
+  const discarded = after('dirty').map((l) => l.slice(3))
+  if (discarded.length) log(`cleanup after ${why}: discarded ${discarded.join(', ')}`)
+  return { commits: known ? made : null, discarded }
 }
 
-function recordFix(e, commits, files, notes) {
-  const sha = commits[0]
+function recordFix(e, commits, notes) {
   e.outcome = 'fixed'
-  e.commitSha = sha
-  e.implementation = { ...e.implementation, files, notes }
-  priorFixes.push({ id: e.id, sha, commits })
-  implementerStart = sha
+  e.commits = commits.map((c) => c.sha)
+  e.commitSha = e.commits[e.commits.length - 1]
+  e.files = [...new Set(commits.flatMap((c) => c.files))]
+  if (notes) e.notes = notes
+  log(`#${e.id} fixed (${e.commits.join(', ')})`)
 }
 
-async function implement(e, siblings) {
-  if (possiblyDirty.size > 0) {
-    e.outcome = 'agent_failed'
-    e.failedAt = 'cleanup'
-    log(`#${e.id} not attempted: an earlier cleanup could not restore the tree`)
-    return
-  }
-  const impl = await run(implementerPrompt(e, siblings), { label: `implement #${e.id}`, phase: 'Implement', schema: IMPL_SCHEMA, ...implementerOpts(e.severity) })
-  if (!impl) {
-    const r = await cleanup(`the dead implementer for #${e.id}`, implementerStart)
-    const commits = r && r.commits ? r.commits : []
-    if (commits.length > 0) {
-      recordFix(e, commits, r.committedFiles, `The implementer died after committing ${commits.join(', ')} and before reporting, so nothing confirms its checks passed: inspect ${commits.length > 1 ? 'these commits' : 'this commit'} with git show.`)
-      log(`#${e.id} implementer died after committing ${commits.join(', ')}`)
-      return
-    }
-    e.outcome = 'agent_failed'
-    e.failedAt = r && r.commits ? 'implementer' : 'implementer (commits unknown)'
-    return
-  }
-  e.implementation = impl
-  const reportedCommit = impl.outcome === 'applied' && impl.committed === true && impl.commitSha
-  const expectedHead = reportedCommit ? impl.commitSha : implementerStart
-  const settled = impl.clean === true && expectedHead && typeof impl.head === 'string' && impl.head.startsWith(expectedHead)
-  const r = settled
-    ? { wasDirty: false, reverted: [], leftDirty: [], commits: [], committedFiles: [] }
-    : await cleanup(`the implementer for #${e.id}`, reportedCommit ? null : implementerStart)
-  const unreported = !reportedCommit && r && r.commits ? r.commits : []
-  if (unreported.length > 0) {
-    recordFix(e, unreported, r.committedFiles, `The implementer reported outcome ${impl.outcome} and did not report its commit as a fix, yet committed ${unreported.join(', ')}: inspect ${unreported.length > 1 ? 'these commits' : 'this commit'} with git show.`)
-    log(`#${e.id} implementer committed ${unreported.join(', ')} without reporting it`)
-    return
-  }
-  if (!reportedCommit && !(r && r.commits)) {
-    e.outcome = 'agent_failed'
-    e.failedAt = 'implementer (commits unknown)'
-    log(`#${e.id} implementer reported outcome ${impl.outcome} without a commit sha, and its commits could not be listed`)
-    return
-  }
-  if (impl.outcome === 'covered') {
-    e.outcome = 'covered'
-    log(`#${e.id} already closed in the current tree`)
-    return
-  }
-  if (impl.outcome === 'not_applied') {
-    e.outcome = 'not_fixed'
-    log(`#${e.id} not auto-fixed: excluded kind ${impl.excludedKind ?? 'unreported'}`)
-    return
-  }
-  if (impl.outcome === 'reverted') {
-    e.outcome = 'reverted'
-    log(`#${e.id} fix attempted and reverted: ${impl.reason.slice(0, 120)}`)
-    return
-  }
-  if (!reportedCommit) {
-    e.outcome = 'reverted'
-    const restored = r !== null && r.leftDirty.length === 0
-    impl.reason = `the implementer left its fix uncommitted, so the cleanup ${restored ? 'restored the tree' : 'tried to restore the tree and failed (see possiblyDirty)'}; its reason: ${impl.reason}`
-    impl.plan = impl.files.length > 0 ? `The discarded fix changed ${impl.files.join(', ')}. ${e.suggestedFix}` : e.suggestedFix
-    log(`#${e.id} fix left uncommitted and ${restored ? 'restored' : 'not fully restored'}`)
-    return
-  }
-  const notes = r && r.wasDirty ? `${impl.notes ? `${impl.notes} ` : ''}The implementer left ${r.reverted.join(', ') || 'paths'} uncommitted after its commit, and the cleanup restored or deleted them: check that the commit does not depend on them.` : impl.notes
-  recordFix(e, [impl.commitSha], impl.files, notes)
-  log(`#${e.id} fixed (commit ${e.commitSha})`)
+function lose(e, at) {
+  e.outcome = 'agent_failed'
+  e.failedAt = at
+  log(`#${e.id} not fixed: ${at}`)
 }
 
-if (clusters.length > 0) {
+function settle(e, r, tree, unclaimed) {
+  const mine = r.outcome === 'applied' && r.commitSha ? (tree.commits || []).filter((c) => c.sha.startsWith(r.commitSha)) : []
+  if (mine.length) {
+    for (const c of mine) unclaimed.delete(c)
+    const discarded = tree.discarded.splice(0)
+    const lost = discarded.length ? `The implementer left ${discarded.join(', ')} uncommitted, now discarded: check that the commit does not need them.` : ''
+    recordFix(e, mine, [r.notes, lost].filter(Boolean).join(' '))
+    return
+  }
+  if (!tree.commits) {
+    if (r.outcome === 'applied' && r.commitSha) recordFix(e, [{ sha: r.commitSha, files: [e.file] }], r.notes)
+    else lose(e, 'implementer (commits unknown)')
+    return
+  }
+  if (r.outcome === 'refuted') {
+    refute(e, 'implementer', r.reason)
+    return
+  }
+  e.outcome = { covered: 'covered', not_applied: 'not_fixed' }[r.outcome] ?? 'reverted'
+  Object.assign(e, { reason: r.reason, plan: r.plan, excludedKind: r.excludedKind })
+  if (e.outcome === 'covered') e.coveredBy = e.lead?.outcome === 'fixed' ? e.lead.id : null
+  if (r.outcome === 'applied') {
+    e.reason = `the implementer committed nothing for it, so whatever it changed was discarded; its reason: ${r.reason}`
+    e.plan = e.suggestedFix
+  }
+  log(`#${e.id} ${e.outcome}: ${String(e.reason).slice(0, 120)}`)
+}
+
+async function implement(findings, siblings = []) {
+  if (possiblyDirty.size) {
+    for (const e of findings) lose(e, 'cleanup')
+    return
+  }
+  const label = `implement ${findings.map((e) => `#${e.id}`).join(' ')}`
+  const severity = SEVERITIES[Math.max(...[...findings, ...siblings].map((e) => rank(e.finalSeverity)))]
+  const outcomes = findings.every(isMinor) ? UNVERIFIED_OUTCOMES : IMPL_OUTCOMES
+  const impl = await run(implementerPrompt(findings, siblings), { label, phase: 'Implement', schema: implSchema(outcomes), ...implementerOpts(severity) })
+  const tree = await settleTree(impl ? label : `the dead ${label}`)
+  const unclaimed = new Set(tree.commits)
+  const lost = []
+  const answerTo = (e) => impl && impl.results.find((x) => x.id === e.id)
+  const answeredNoFix = (e) => e.outcome !== 'fixed' && !!answerTo(e) && answerTo(e).outcome !== 'applied'
+  for (const e of findings) {
+    const r = answerTo(e)
+    if (r) settle(e, r, tree, unclaimed)
+    else lost.push(e)
+  }
+  for (const c of unclaimed) {
+    const fits = [
+      (x) => x.outcome !== 'fixed' && !answeredNoFix(x) && c.files.includes(x.file),
+      (x) => x.outcome === 'fixed' && c.files.includes(x.file),
+      (x) => !answeredNoFix(x),
+      (x) => c.files.includes(x.file),
+      () => true,
+    ]
+    const e = findings.find(fits.find((fit) => findings.some(fit)))
+    const earlier = e.outcome === 'fixed' ? e.commits.map((sha, k) => ({ sha, files: k ? [] : e.files })) : []
+    const how = impl ? `The implementer did not report ${c.sha} as a fix${e.outcome && e.outcome !== 'fixed' ? ` and answered ${e.outcome}` : ''}` : `The implementer died after committing ${c.sha}`
+    if (e.status === 'refuted') Object.assign(e, { status: 'confirmed', refutedBy: null, refuteReason: null })
+    recordFix(e, [...earlier, c], [e.notes, `${how}, so nothing confirms its checks passed: inspect it with git show.`].filter(Boolean).join(' '))
+  }
+  for (const e of lost.filter((x) => x.outcome !== 'fixed')) {
+    if (findings.length > 1) await implement([e])
+    else lose(e, tree.commits ? 'implementer' : 'implementer (commits unknown)')
+  }
+}
+
+const severest = (members) => Math.max(...members.map((e) => rank(e.finalSeverity)))
+
+if (confirmed.length) {
+  const clusters = await clustersOf(confirmed)
   phase('Implement')
-  const head = await run(`Run \`${GIT} rev-parse HEAD\` and report the sha it prints. Do nothing else.`, { label: 'read HEAD', phase: 'Implement', schema: HEAD_SCHEMA, ...HEAD_OPTS })
-  if (head && /^[0-9a-f]{40}([0-9a-f]{24})?$/.test(head.sha)) implementerStart = head.sha
-  else log('reading HEAD failed; until the first fix lands, any implementer that reports no commit sha, dead or alive, is reported as failed with its commits unknown')
-  for (const cl of clusters) {
-    const lead = byId(cl.leadId)
-    const siblings = cl.memberIds.filter((id) => id !== cl.leadId).map(byId)
-    await implement(lead, siblings)
-    const fix = lead.outcome === 'fixed' ? priorFixes.find((p) => p.id === lead.id) : null
-    const checks = fix
-      ? await parallel(siblings.map((s) => () => run(siblingPrompt(s, lead, fix), { label: `sibling #${s.id} vs fix #${lead.id}`, phase: 'Cover', schema: SIBLING_SCHEMA, ...SIBLING_OPTS })))
+  const head = await sh('git rev-parse HEAD', 'read HEAD', 'Implement')
+  if (head && /^[0-9a-f]{40,64}$/.test(head.out.trim())) committedUpTo = head.out.trim()
+  else log('reading HEAD failed; the first implementer\'s commits cannot be listed')
+
+  const minor = []
+  const major = clusters.filter((cl) => ![cl.lead, ...cl.siblings].every(isMinor))
+  for (const cl of clusters) if (!major.includes(cl)) minor.push([cl.lead, ...cl.siblings])
+  major.sort((a, b) => severest([b.lead, ...b.siblings]) - severest([a.lead, ...a.siblings]))
+  for (const { lead, siblings } of major) {
+    await implement([lead], siblings)
+    for (const s of siblings) s.lead = lead
+    const rest = siblings.filter((s) => !isMinor(s))
+    const checks = lead.outcome === 'fixed'
+      ? await parallel(rest.map((s) => () => run(siblingPrompt(s, lead), { label: `sibling #${s.id} vs fix #${lead.id}`, phase: 'Cover', schema: SIBLING_SCHEMA, ...SIBLING_OPTS })))
       : []
-    for (const [k, s] of siblings.entries()) {
-      if (checks[k] && checks[k].covered) {
+    for (const [k, s] of rest.entries()) {
+      if (checks[k]?.covered) {
         s.outcome = 'covered'
         s.coveredBy = lead.id
         log(`#${s.id} covered by the fix for #${lead.id}`)
-        continue
+      } else {
+        await implement([s])
       }
-      await implement(s, [])
     }
+    if (rest.length < siblings.length) minor.push(siblings.filter(isMinor))
   }
+
+  minor.sort((a, b) => (a[0].file < b[0].file ? -1 : a[0].file > b[0].file ? 1 : 0))
+  let batch = []
+  for (const group of minor) {
+    if (batch.length && batch.length + group.length > MINOR_BATCH) {
+      await implement(batch)
+      batch = []
+    }
+    batch.push(...group)
+  }
+  if (batch.length) await implement(batch)
 }
 
 log(`done: ${registry.filter((e) => e.outcome === 'fixed').length} fixed, ${registry.filter((e) => e.outcome === 'covered').length} covered, ${registry.filter((e) => e.outcome === 'not_fixed').length} confirmed not auto-fixed, ${registry.filter((e) => e.outcome === 'reverted').length} reverted, ${registry.filter((e) => e.status === 'agent_failed' || e.outcome === 'agent_failed').length} agent-failed, ${registry.filter((e) => e.status === 'refuted').length} refuted, ${finderFailures.length} finder(s) failed`)
@@ -741,16 +741,15 @@ function reported(e) {
   if (e.failedAt) f.failedAt = e.failedAt
   if (!e.outcome) return f
   f.outcome = e.outcome
-  const impl = e.implementation
   if (e.outcome === 'fixed') {
-    Object.assign(f, { commitSha: e.commitSha, files: impl.files })
-    if (impl.notes && impl.notes.trim()) f.notes = impl.notes
+    Object.assign(f, { commitSha: e.commitSha, files: e.files })
+    if (e.notes) f.notes = e.notes
   } else if (e.outcome === 'covered') {
     f.coveredBy = e.coveredBy ?? null
   } else if (e.outcome === 'not_fixed') {
-    Object.assign(f, { excludedKind: impl.excludedKind, plan: impl.plan })
+    Object.assign(f, { excludedKind: e.excludedKind, plan: e.plan })
   } else if (e.outcome === 'reverted') {
-    Object.assign(f, { reason: impl.reason, plan: impl.plan })
+    Object.assign(f, { reason: e.reason, plan: e.plan })
   }
   return f
 }
@@ -758,7 +757,7 @@ function reported(e) {
 return {
   implementerModel: IMPLEMENTER_MODEL,
   checksConfigured: CHECKS !== null,
-  excludedKinds: Object.fromEntries(EXCLUSION_KEYS.filter((k) => registry.some((e) => e.outcome === 'not_fixed' && e.implementation.excludedKind === k)).map((k) => [k, EXCLUSIONS[k]])),
+  excludedKinds: Object.fromEntries(EXCLUSION_KEYS.filter((k) => registry.some((e) => e.outcome === 'not_fixed' && e.excludedKind === k)).map((k) => [k, EXCLUSIONS[k]])),
   finderFailures,
   possiblyDirty: [...possiblyDirty],
   findings: registry.map(reported),

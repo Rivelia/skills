@@ -7,44 +7,42 @@ disable-model-invocation: true
 
 # Babysit
 
-Every MR ends **merged**, or held on a question for the user. A held MR leaves the others running. The work is done when each MR is merged with a squash commit carrying its `Changelog:` trailer and its source branch deleted, or is waiting on a question you asked.
+You are done when every MR is merged, by a squash commit carrying its `Changelog:` trailer and with its source branch deleted, or **held** on a question you asked the user. A held MR leaves the others running.
 
 ## 1. Resolve the MRs
 
-An argument is an MR: `!988`, `988` or its URL. With no argument, take the MR whose source branch is the current branch: `glab mr list --source-branch "$(git branch --show-current)"`. If there is none, or an MR is closed or merged, say so and stop for that MR.
+An argument is an MR: `!988`, `988` or its URL. Without one, take the MR of the current branch: `glab mr list --source-branch "$(git branch --show-current)"`. If there is none, or it is closed or merged, say so and drop it.
 
 ## 2. Give each MR a worktree
 
-An MR whose source branch the session's directory has checked out runs there, in place. Any other MR gets its own worktree at `origin/<source_branch>`, on a local branch tracking it, set up with the project's command (AGENTS.md names it). A session started in a worktree may not be able to: some harnesses block it, and its workflows' agents, from writing to any other worktree, so tell the user to start those MRs from a session without one. Push with `git push origin HEAD:<source_branch>`: another session's worktree may hold the branch itself.
+The MR whose source branch the session has checked out runs in place. Any other gets a worktree at `origin/<source_branch>`, on a local branch tracking it, set up with the project's command (AGENTS.md names it); push from it with `git push origin HEAD:<source_branch>`, since another session's worktree may hold the branch. Some harnesses block a session started in a worktree from writing to another: tell the user to start those MRs from a session without one.
 
-If `detailed_merge_status` is `need_rebase` or `conflict`, rebase onto the target branch first. When resolving a conflict needs a judgement call, ask the user.
+When `detailed_merge_status` is `need_rebase` or `conflict`, first rebase onto the target branch. Ask the user about a conflict that needs a judgement call.
 
 ## 3. Run merge-ready on each
 
-Invoke the `merge-ready-workflow` skill once to load its steps, with scope `branch`. Then launch one Workflow per MR, all at once. Each gets that MR's worktree as `root` and its own `base` and `loopStart`. Handle each result on its own.
+Load the `merge-ready-workflow` skill once, for scope `branch`, then launch one Workflow per MR, all at once, each with its own worktree as `root`, `base` and `loopStart`. Handle each result as it comes, by the skill's report rules.
 
-Read each result by the skill's own report rules. **Hold** the MR and ask the user when any of these is true:
+**Hold** the MR and ask the user when:
 
-- `stopReason` is not `converged`.
-- `possiblyDirty` is non-empty.
-- A finding left `not_fixed` needs a design choice.
-- A `MUST KILL` refactor is reported for the user.
-- An encoding is listed as unenforced.
-- The debt review lists a decision.
+- `stopReason` is not `converged`, or `possiblyDirty` is non-empty;
+- a `not_fixed` finding needs a design choice;
+- a `MUST KILL` refactor is left for the user, or an encoding is unenforced;
+- the debt review lists a decision.
 
-When the user accepts a `redesign-suggested` proposal, drop the loop commits it `replaces`, implement it on the author's version, revalidate what it names, squash the branch, and rerun merge-ready with scope `branch`, not from the last run's HEAD: the rest of the branch was reviewed against code the redesign removed.
+When the user accepts a `redesign-suggested` proposal: drop the loop commits it `replaces`, implement it on the author's version, measure what it says to revalidate, squash the branch, and rerun merge-ready with scope `branch` rather than from the last HEAD, since the rest was reviewed against code the redesign removed.
 
-Apply a confirmed `not_fixed` finding yourself when it comes with a concrete plan, then run the checks it names. Frontend changes get the project's browser verification before the push (see AGENTS.md).
+Apply a `not_fixed` finding that comes with a concrete plan yourself, and run its checks. Frontend changes get the project's browser verification before the push (see AGENTS.md).
 
 ## 4. Push
 
-Push only a HEAD that a merge-ready run ended on, or that HEAD plus changes that need no review: a rebase with no conflicts to resolve, or a fix for a lint, formatting or syntax error that leaves behaviour unchanged. Merge-ready must review every other commit made after its run ended, so each one goes through a new merge-ready run before the push. That includes a `not_fixed` plan, a change from the user's answer to a hold, your own fix to the run's output, a pipeline fix and a conflict resolution. Launch the run with the last run's final HEAD as its scope, so it covers only the unseen commits. Read its result as in step 3, including the hold conditions. Checks and browser verification don't replace this run.
+Push only a HEAD a merge-ready run ended on. Any later commit first goes through a new run whose scope is that HEAD, so it covers only what is unseen: a `not_fixed` plan, a change from the user's answer, your own fix to the run's output, a pipeline fix, a conflict resolution. Read its result as in step 3; checks and browser verification do not replace it. Only two things need no run: a rebase without conflicts, and a lint, formatting or syntax fix that leaves behaviour unchanged.
 
-Push with the hooks running; `--no-verify` is off-limits. A pre-push hook that runs the whole suite can time out while the other workflows load the machine. Rerun each failing file on its own. If it passes alone and the diff doesn't touch it, push again, and wait for the load to drop if it fails again. A test that also fails alone is a real failure: fix it in the MR's worktree.
+Push with the hooks, never `--no-verify`. A pre-push hook running the whole suite can time out while other workflows load the machine: rerun each failing file alone. When it passes and the diff does not touch it, push again, waiting for the load to drop if need be. When it fails alone too, fix it in the MR's worktree.
 
 ## 5. Ready, approve, merge
 
-Do these after the push, because a push can reset approvals:
+After the push, since a push can reset approvals:
 
 ```bash
 glab mr update <iid> --ready
@@ -60,28 +58,22 @@ glab api --method PUT projects/:id/merge_requests/<iid>/merge -F auto_merge=true
 Changelog: <value>"
 ```
 
-Take the `Changelog:` value from the project's commit doc (AGENTS.md names it). Otherwise map the title's type: `feat` → `added`, `fix` → `fixed`, `refactor` → `changed`, `perf` → `performance`, anything else → `other`.
+Take the `Changelog:` value from the project's commit doc (AGENTS.md names it), else from the title's type: `feat` → `added`, `fix` → `fixed`, `refactor` → `changed`, `perf` → `performance`, anything else → `other`.
 
 ## 6. Watch until merged
 
-Run one background watch per MR:
+One background watch per MR:
 
 ```bash
 for i in $(seq 1 120); do s=$(glab mr view <iid> -F json | jq -r '"\(.state) \(.head_pipeline.status) \(.detailed_merge_status)"'); case "$s" in merged*|closed*|*failed*|*canceled*|*need_rebase*|*conflict*) echo "$s"; exit 0;; esac; sleep 30; done; echo "timeout: $s"
 ```
 
-When the watch reports:
-
-- **Failed pipeline**: read the failed jobs' logs (`glab ci view`, or `glab api projects/:id/jobs/<id>/trace`). Rerun a flaky test locally to tell it from a real failure. For a flaky one, retry the job with `glab ci retry <job-id>`. When the job is not retryable, start a new MR pipeline with `glab api --method POST projects/:id/merge_requests/<iid>/pipelines`. A failed pipeline cancels the auto-merge, so run step 5's merge command again. Fix a real failure in the MR's worktree, then go back to step 4.
-- **`need_rebase` or `conflict`**: rebase as in step 2, then go back to step 4.
+- **Failed pipeline**: read the failed jobs' logs (`glab ci view`, or `glab api projects/:id/jobs/<id>/trace`) and rerun the test locally to tell a flaky one from a real failure. Flaky: `glab ci retry <job-id>`, or, when the job cannot be retried, a new pipeline with `glab api --method POST projects/:id/merge_requests/<iid>/pipelines`. Then set the auto-merge again (step 5), which the failure cancelled. Real: fix it in the MR's worktree and go back to step 4.
+- **`need_rebase` or `conflict`**: rebase as in step 2, then step 4.
 - **`timeout`**: restart the watch.
 
-Once an MR merges, confirm two things: `squash_commit_sha` names a commit whose message ends with the trailer, and `git ls-remote origin <source_branch>` prints nothing. Then remove any worktree and local branch this skill created for it.
+Once merged, check that the message of `squash_commit_sha` ends with the trailer and that `git ls-remote origin <source_branch>` prints nothing. Then remove the worktree and local branch you created for it.
 
 ## 7. Report
 
-For each MR, give:
-
-- what merge-ready found and fixed, by its report rules;
-- what you fixed yourself, and every push retry and its reason;
-- the squash commit, or the question the MR is held on.
+For each MR: what merge-ready found and fixed, by its report rules; what you fixed yourself; each push retry and why; and the squash commit, or the question it is held on.

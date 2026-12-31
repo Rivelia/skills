@@ -1,0 +1,146 @@
+const { test } = require('node:test')
+const assert = require('node:assert/strict')
+const { SCRIPTS, repo, runWorkflow } = require('./harness.cjs')
+
+const FILES = ['a.ts', 'b.ts', 'c.ts']
+
+function setUp(t, extra = {}) {
+  const r = repo(Object.fromEntries(FILES.map((f) => [f, 'let v = 0\n'])))
+  t.after(r.remove)
+  for (const f of FILES) r.write(f, 'let v = 1\n')
+  const loopStart = r.commit('author')
+  return { r, loopStart, args: { scope: 'branch', root: r.root, base: r.base, loopStart, context: 'A project.', pruneExts: ['.ts'], reviewScript: SCRIPTS.review, simplifyScript: SCRIPTS.simplify, noCommentsScript: SCRIPTS.noComments, ...extra } }
+}
+
+// `rounds[n]` lists the findings the finders of round n+1 report, one finder per file.
+function agents(r, rounds, { fixText = (n) => `let v = ${n}\n`, design, debt = { refactors: [], decisions: [] }, extra = () => undefined } = {}) {
+  let round = 0
+  let n = 1
+  const severities = []
+  return (label, prompt, opts) => {
+    const custom = extra(label, prompt, opts)
+    if (custom !== undefined) return custom
+    if (label.startsWith('scout')) {
+      if (label !== 'scout @closing') round = Number(label.slice(7))
+      const files = [...prompt.matchAll(/^- (\S+\.ts)$/gm)].map((m) => m[1])
+      return { dimensions: files.map((f) => ({ key: f, title: f, focus: f, files: [f], production: true })) }
+    }
+    if (label.startsWith('find: ')) {
+      const key = label.slice(6)
+      const mine = key === 'loop-changes' ? rounds.confirm?.splice(0) || [] : (rounds[round - 1] || []).filter((f) => f.file === key)
+      for (const f of mine) severities.push(f.severity)
+      return { findings: mine.map((f) => ({ title: 'T', line: 1, description: 'D.', evidence: 'E', suggestedFix: 'F', ...f })) }
+    }
+    if (label.startsWith('materiality')) return { verdict: 'confirm', ground: 'none', severity: 'low', reason: '' }
+    if (label.startsWith('technical')) return { verdict: 'confirm', reason: '' }
+    if (label === 'root-cause clustering') return { clusters: [] }
+    if (label.startsWith('implement')) {
+      return { results: [...prompt.matchAll(/Finding #(\d+) .*\nLocation: (\S+?):/g)].map(([, id, file]) => {
+        r.write(file, fixText(++n))
+        return { id: Number(id), outcome: 'applied', commitSha: r.commit(`fix ${id}`), reason: '', excludedKind: null, plan: '', notes: '' }
+      }) }
+    }
+    if (label.startsWith('triage')) return { verdicts: [...prompt.matchAll(/Finding #(\d+)/g)].map((m) => ({ id: Number(m[1]), kinds: ['logic'], reason: '' })) }
+    if (label.startsWith('design')) return design
+    if (label === 'debt review') return debt
+    if (label.startsWith('sicko')) return { touchedFiles: [], deletions: 0, mustKills: [], skips: [] }
+    if (label.startsWith('find:')) return { findings: [] }
+    throw new Error(`unexpected agent ${label}`)
+  }
+}
+
+test('a quiet first round converges with no confirmation, and nothing is committed', async (t) => {
+  const { r, args, loopStart } = setUp(t)
+  const { result, labelled } = await runWorkflow('mergeReady', args, agents(r, [[]]))
+  assert.deepEqual([result.stopReason, result.rounds.length], ['converged', 1])
+  assert.equal(labelled(/^find: loop-changes/).length, 0)
+  assert.equal(result.simplify.ran, true)
+  assert.equal(r.git('rev-parse', 'HEAD'), loopStart)
+})
+
+for (const direct of [true, false]) {
+  test(`once quiet, one finder reads what the loop changed instead of the whole scope (${direct ? 'own shell' : 'relayed'})`, async (t) => {
+    const { r, args, loopStart } = setUp(t)
+    const high = (file) => ({ file, severity: 'high' })
+    const { result, labelled } = await runWorkflow('mergeReady', args, agents(r, [[high('a.ts'), high('b.ts')], [high('a.ts'), high('b.ts')], []]), { direct })
+    assert.equal(result.stopReason, 'converged')
+    assert.deepEqual(result.rounds.map((x) => [x.round, Boolean(x.confirmation), x.setAside ?? 0]), [[1, false, 0], [2, false, 0], [3, false, 1], [4, true, 1]])
+    const [finder] = labelled(/^find: loop-changes/)
+    assert.ok(finder.prompt.includes(`git diff ${loopStart} HEAD`))
+    assert.ok(finder.prompt.includes('- a.ts\n- b.ts') && !finder.prompt.includes('- c.ts'))
+    assert.deepEqual(labelled(/^scout/).map((c) => c.label), ['scout @1', 'scout @2', 'scout @3'])
+  })
+}
+
+test('a high fix found by the confirmation reopens the loop, a medium one does not', async (t) => {
+  for (const [severity, count] of [['high', 6], ['medium', 4]]) {
+    const { r, args } = setUp(t)
+    const both = [{ file: 'a.ts', severity: 'high' }, { file: 'b.ts', severity: 'high' }]
+    const rounds = [both, both]
+    rounds.confirm = [{ file: 'a.ts', severity }]
+    const { result } = await runWorkflow('mergeReady', args, agents(r, rounds))
+    assert.equal(result.stopReason, 'converged')
+    assert.equal(result.rounds.length, count, severity)
+  }
+})
+
+test('three rounds of production fixes in one file bring a design review, whose costs stop the loop', async (t) => {
+  const { r, args } = setUp(t, { checkCmd: 'true' })
+  const again = [{ file: 'a.ts', severity: 'high' }]
+  const design = { verdict: 'redesign', reason: 'Shared.', design: 'Better.', replaces: [], revalidate: '', cons: ['slower'], files: ['a.ts'] }
+  const { result } = await runWorkflow('mergeReady', args, agents(r, [again, again, again], { design }))
+  assert.equal(result.stopReason, 'redesign-suggested')
+  assert.match(result.designReviews[0].auto.why, /slower/)
+})
+
+test('a redesign without cost lands, and one the check rejects is undone', async (t) => {
+  for (const lands of [true, false]) {
+    const { r, args } = setUp(t, { checkCmd: 'grep -q redesigned a.ts && test ! -f broken || ! grep -q redesigned a.ts' })
+    const again = [{ file: 'a.ts', severity: 'high' }]
+    const design = { verdict: 'redesign', reason: 'Shared.', design: 'Better.', replaces: [], revalidate: '', cons: [], files: ['a.ts', 'broken'] }
+    const { result } = await runWorkflow('mergeReady', args, agents(r, [again, again, again], {
+      design,
+      fixText: (n) => `let v = ${n}\nlet w = 1\nlet x = 1\n`,
+      extra: (label) => {
+        if (label.startsWith('redesign skeptic')) return { cons: [] }
+        if (label.startsWith('redesign a.ts')) {
+          r.write('a.ts', 'redesigned\n')
+          if (!lands) r.write('broken', '')
+          return { done: true, reason: '' }
+        }
+        if (label.startsWith('commit redesign')) { r.commit('redesign'); return { problem: '' } }
+      },
+    }))
+    const { auto } = result.designReviews[0]
+    assert.equal(auto.applied, lands)
+    if (lands) assert.deepEqual([auto.files, auto.netLines, result.stopReason], [['a.ts'], -2, 'converged'])
+    else assert.deepEqual([result.stopReason, r.git('status', '--porcelain'), r.read('a.ts').includes('redesigned')], ['redesign-suggested', '', false])
+  }
+})
+
+test('debt refactors and flags over the fixes reach simplify as seeds, and the refactors get a closing review', async (t) => {
+  const { r, args } = setUp(t)
+  const { result, labelled } = await runWorkflow('mergeReady', args, agents(r, [[]], {
+    debt: { refactors: [{ file: 'b.ts', symbol: 'v', description: 'Twice.' }], decisions: [] },
+    extra: (label, prompt) => {
+      if (label.startsWith('judge:seeds')) return { verdicts: [{ index: 0, approved: true, reason: '' }] }
+      if (label.startsWith('apply:seeds')) { r.write('b.ts', 'let once = 1 // why\n'); return { applied: [{ index: 0, description: 'Merged.', files: ['b.ts'], kind: 'reshape', where: '' }], createdFiles: [], failed: [] } }
+      if (label === 'commit simplify') { r.commit('simplify'); return { discarded: [], problem: '' } }
+    },
+  }))
+  assert.equal(result.simplify.result.seeds.applied.length, 1)
+  assert.deepEqual(result.closingReview.files, ['b.ts'])
+  assert.equal(result.closingReview.ran, true)
+  assert.deepEqual(labelled(/^sicko/).map((c) => c.label), ['sicko:b.ts@after simplify'])
+  assert.deepEqual(result.possiblyDirty, [])
+})
+
+test('uncommitted changes stop the launch untouched', async (t) => {
+  const { r, args } = setUp(t)
+  r.write('mine.js', 'work in progress\n')
+  const { result: out, calls } = await runWorkflow('mergeReady', args, () => { throw new Error('no agent expected') })
+  assert.equal(out.stopReason, 'prepare-failed')
+  assert.match(out.stopDetail, /mine\.js/)
+  assert.equal(r.read('mine.js'), 'work in progress\n')
+  assert.equal(calls.length, 0)
+})

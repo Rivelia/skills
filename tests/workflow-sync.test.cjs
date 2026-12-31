@@ -29,19 +29,13 @@ test('no-comments.mjs embeds the Comment Sicko prompt of no-comments/SKILL.md ve
   assert.equal(constant('no-comments/no-comments.mjs', 'SICKO_PROMPT'), fenced[1])
 })
 
-test('no-comments.mjs embeds the intro, the tracing rule and steps 2 to 4 of no-comments/SKILL.md verbatim', () => {
+test('no-comments.mjs embeds the tracing rule, the corrections of step 2 and steps 3 and 4 of no-comments/SKILL.md verbatim', () => {
   const skillLines = read('no-comments/SKILL.md').split('\n')
-  const prefixes = {
-    SKILL_INTRO: 'Spawn Comment Sicko.',
-    TRACING: 'Some steps below say to trace',
-    STEP_2: '2. ',
-    STEP_3: '3. ',
-    STEP_4: '4. ',
-  }
+  const prefixes = { TRACING: 'To trace a symbol', CORRECTIONS: '   Restore a deletion', STEP_3: '3. ', STEP_4: '4. ' }
   for (const [name, prefix] of Object.entries(prefixes)) {
     const matches = skillLines.filter((line) => line.startsWith(prefix))
     assert.equal(matches.length, 1, `no-comments/SKILL.md has ${matches.length} lines starting with ${JSON.stringify(prefix)}`)
-    assert.equal(constant('no-comments/no-comments.mjs', name), matches[0], `${name} differs from its line of no-comments/SKILL.md`)
+    assert.equal(constant('no-comments/no-comments.mjs', name), matches[0].trim(), `${name} differs from its line of no-comments/SKILL.md`)
   }
 })
 
@@ -52,12 +46,26 @@ test('merge-ready.mjs and simplify.mjs share one default exclusion pattern', () 
   )
 })
 
-test('merge-ready.mjs and simplify.mjs share one comment token pattern', () => {
-  assert.equal(
-    constant('merge-ready-workflow/merge-ready.mjs', 'COMMENT_TOKEN'),
-    constant('simplify-workflow/simplify.mjs', 'COMMENT_TOKEN'),
-  )
-})
+const SCRIPTS = ['adversarial-review-workflow/review.mjs', 'no-comments/no-comments.mjs', 'simplify-workflow/simplify.mjs', 'merge-ready-workflow/merge-ready.mjs']
+
+function declaration(path, name) {
+  const match = new RegExp(`\\n((?:async )?function ${name}\\(|const ${name} = )[\\s\\S]*?(?=\\n\\n)`).exec(read(path))
+  return match && match[0]
+}
+
+for (const [names, holders] of [
+  [['shellQuote', 'RELAY_SCHEMA', 'parseShell', 'runDirectly', 'hasDirectShell', 'sh'], 4],
+  [['runCheck'], 3],
+  [['readTree', 'commitTree', 'shLines', 'utf8Length', 'COMMENT_SYNTAX', 'COMMENT_SCAN', 'scanComments'], 2],
+]) {
+  for (const name of names) {
+    test(`every workflow script that declares ${name} declares the same one`, () => {
+      const found = SCRIPTS.map((path) => declaration(path, name)).filter(Boolean)
+      assert.equal(found.length, holders)
+      for (const other of found) assert.equal(other, found[0])
+    })
+  }
+}
 
 test('merge-ready.mjs hunts debt with bullets of mr-rebase-review/SKILL.md step 5, verbatim', () => {
   const skillLines = new Set(read('mr-rebase-review/SKILL.md').split('\n').map((line) => line.trim()))

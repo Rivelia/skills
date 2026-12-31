@@ -1,13 +1,13 @@
 # Reporting a no-comments.mjs result
 
-A comment pass returns `mode` (`full`, `flags`, `delete-only`). Report it in one short block:
+One short block, leaving out what is empty:
 
-- `deletions` comments deleted over `batches` batches, with each entry of `restored` (the comment, its file and the exception it fits) and `reruns`, the batches the auditor rejected once and Comment Sicko redid.
-- `revertedBatches`: rejected twice, or once with a revert that failed; give the files and the `failure`. Their files were reverted and keep every comment, except when `reverted` is false: then say prominently that the revert failed and the batch's rejected edits went into the commit. `deadBatches`: an agent died, naming it (`at`); when `reverted` is false, say prominently that the batch's unaudited edits went into the commit.
-- `mustKills.applied`: one line each, the symbol and what changed. `mustKills.reported`: flagged but not applied, one line each with its reason; for a `delete-only` pass these are the refactors left for the user.
-- `encodings`, prominently: each constraint, the kind of enforcement (`type`, `lint`, `test`, `runtime-check`) and `where` it lives, saying the user should check each one was done properly. A `runtime-check` changes behaviour; name it as such.
-- `unenforced`: each constraint whose comment was deleted with nothing enforcing it, with its `sketch` when present. `open`: everything else the fix stage left open. `shapeSketch`: relay it when the fixes needed a new shape.
-- `checkFailures`, prominently, when non-empty; `verification` `baseline-failed` or `fixup-died`: the pass was not verified.
-- `commit`: the sha and files, or `reason` when nothing was committed; name any `discarded` check outputs, deleted instead of committed.
+- `deletions` over `batches` batches, each `restored` comment with its file and exception, and the `reruns`.
+- `revertedBatches` (rejected twice; give the `failure`) and `deadBatches` (an agent died, `at`): their files keep their comments. When `reverted` is false, say prominently that unaudited edits went into the commit.
+- `mustKills.applied`: the symbol and what changed. `mustKills.reported`: refactors left for the user, with their reason.
+- `encodings`, prominently: each constraint, its `kind` of enforcement and `where` it lives. The user should check each; a `runtime-check` changes behaviour.
+- `unenforced`: constraints whose comment is gone with nothing enforcing them, with the `sketch`. `open`: what the fix stage left. `shapeSketch`.
+- Prominently: `checkFailures`, and a `verification` of `fixup-died` or `unverified`, which leave the pass unchecked. Also `preexistingFailures`, which the check already had before the pass.
+- `commit`: its sha and files, or its `reason`, and the check outputs it `discarded`.
 
-A `flags` pass reports its `seeds` count instead of fixes: the seeds go to simplify's judge, whose verdicts the simplify report carries. When the caller says simplify did not run, no judge saw them and their comments are already deleted: list each `must-kill` seed (its file, symbol and description) as a refactor left for the user, and each `constraint` seed (its file and description) as a constraint whose comment was deleted with nothing enforcing it.
+A `flags` pass returns `seeds` for simplify's judge, whose verdicts the simplify report carries: give only their number. When no judge saw them, their comments are gone all the same: list each `must-kill` as a refactor left for the user and each `constraint` as one nothing enforces.
