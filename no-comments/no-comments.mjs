@@ -276,7 +276,7 @@ async function runDirectly(command) {
   }
 }
 
-const hasDirectShell = () => (directShell ??= (async () => typeof codemode !== 'undefined' && (await runDirectly(`cd ${shellQuote(ROOT)}; echo "::exit:: $?"`))?.code === 0)())
+const hasDirectShell = () => (directShell ??= (async () => typeof codemode !== 'undefined' && (await runDirectly(`( cd ${shellQuote(ROOT)} ); echo "::exit:: $?"`))?.code === 0)())
 
 // Runs a command from ROOT: by itself in Vulcain, whose scripts can reach the
 // machine's shell, through a Haiku agent elsewhere or when that fails.

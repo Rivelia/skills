@@ -105,7 +105,7 @@ async function runDirectly(command) {
   }
 }
 
-const hasDirectShell = () => (directShell ??= (async () => typeof codemode !== 'undefined' && (await runDirectly(`cd ${shellQuote(ROOT)}; echo "::exit:: $?"`))?.code === 0)())
+const hasDirectShell = () => (directShell ??= (async () => typeof codemode !== 'undefined' && (await runDirectly(`( cd ${shellQuote(ROOT)} ); echo "::exit:: $?"`))?.code === 0)())
 
 // Runs a command from ROOT: by itself in Vulcain, whose scripts can reach the
 // machine's shell, through a Haiku agent elsewhere or when that fails.
@@ -908,7 +908,11 @@ while (true) {
     filesCreatedDuringRun.push(...created)
     for (const change of applied) {
       for (const f of change.files ?? []) {
-        if (!known.has(f)) continue
+        if (!known.has(f)) {
+          if (EXCLUDE_RE.test(f)) continue
+          known.add(f)
+          newFiles.push(f)
+        }
         changedSinceSweep.add(f)
         const owner = batches.find(b => b !== batch && b.status !== 'abandoned' && b.files.includes(f))
         if (owner) revived.add(owner)
@@ -982,7 +986,7 @@ log(commit.committed ? `simplify committed as ${commit.commitSha} (${commit.file
 const lateEdits = await changedAfter(settledTree, commit, 'list late edits')
 if (commit.clean) {
   dropUndone(commit.files)
-  if (!commit.files.length) allChanges.length = 0
+  allChanges.splice(0, Infinity, ...allChanges.filter(c => c.files?.some(f => commit.files.includes(f))))
 }
 const accountedFiles = new Set([...[...allChanges, ...seedChanges].flatMap(c => c.files ?? []), ...filesCreatedDuringRun])
 const unaccountedFiles = commit.files.filter(f => unreportedEdits.has(f) || lateEdits.includes(f) || !accountedFiles.has(f))

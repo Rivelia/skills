@@ -17,7 +17,7 @@ An argument is an MR: `!988`, `988` or its URL. Without one, take the MR of the 
 
 Fetch first. The MR whose source branch the session has checked out runs in place, fast-forwarded to `origin/<source_branch>`, where another session may have pushed. When it holds uncommitted changes or unpushed commits, first ask the user whether they belong in the MR, since they would be merged with it; if not, that MR gets a worktree too. Any other gets a worktree at `origin/<source_branch>`, on a local branch tracking it, set up with the project's command (AGENTS.md names it); push from it with `git push origin HEAD:<source_branch>`, since another session's worktree may hold the branch, plus `--force-with-lease=<source_branch>:<sha>` after a rebase, `<sha>` being the commit of `origin/<source_branch>` you started from or last pushed, never one a later fetch brought. Some harnesses block a session started in a worktree from writing to another: tell the user to start those MRs from a session without one.
 
-When `detailed_merge_status` is `need_rebase` or `conflict`, first rebase onto the target branch. Ask the user about a conflict that needs a judgement call.
+When `detailed_merge_status` is `need_rebase` or `conflict`, first rebase onto the target branch. When git skips a commit as previously applied, check that the target did not revert it since. Ask the user about a conflict that needs a judgement call.
 
 ## 3. Run merge-ready on each
 

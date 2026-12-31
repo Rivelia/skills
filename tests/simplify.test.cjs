@@ -158,6 +158,35 @@ test('a seed whose judge or applier never answers, or answers without it, is rep
   }
 })
 
+test('a file outside the scope that an applier changed is read by a finder too', async (t) => {
+  const { r, args } = setUp(t)
+  r.write('lib/caller.ts', 'let c = 1\n')
+  args.base = r.commit('caller')
+  r.write('a/x.ts', 'let x = 3\n')
+  r.commit('mine')
+  const { result, labelled } = await runWorkflow('simplify', args, agents(r, { a: [[['a/x.ts', 'lib/caller.ts']]] }))
+  assert.deepEqual(result.commit.files, ['a/x.ts', 'lib/caller.ts'])
+  assert.ok(labelled(/^find:/).some((c) => c.prompt.includes('- lib/caller.ts')))
+})
+
+test('a change the fix-up undid is not reported as applied', async (t) => {
+  const { r, args } = setUp(t, { checkCmd: 'grep -q "let x = 1" a/x.ts' })
+  const before = r.read('a/x.ts')
+  const play = agents(r, { a: [[['a/x.ts']]], b: [[['b/y.ts']]] })
+  const { result } = await runWorkflow('simplify', args, (label, prompt) => {
+    if (label !== 'fix:simplify') return play(label, prompt)
+    r.write('a/x.ts', before)
+    return { fixed: ['Undone.'], remaining: [], preexisting: [] }
+  })
+  assert.deepEqual([result.commit.files, result.changesApplied, result.summary['Code simplifications'].map((c) => c.files)], [['b/y.ts'], 1, [['b/y.ts']]])
+})
+
+test('no command moves the shell out of the folder it starts in', async (t) => {
+  const { r, args } = setUp(t)
+  const { commands } = await runWorkflow('simplify', args, agents(r, {}))
+  assert.deepEqual(commands.filter((c) => !/^(\(|out=)/.test(c)), [])
+})
+
 test('an enforcement a later round removed is reported as failed, and undone edits are not counted', async (t) => {
   const { r, args } = setUp(t, { seeds: [{ kind: 'constraint', file: 'a/x.ts', symbol: 'x', description: 'x stays odd' }] })
   const before = r.read('a/x.ts')
