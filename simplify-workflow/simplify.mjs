@@ -487,7 +487,7 @@ An automated simplification run has just edited this project, its last edits unc
 
 ${input.checkCmd}
 
-${output ? `Its output ends with:\n${output}\n\n` : ''}Repair what the run broke with the smallest behaviour-preserving fixes until the check passes, in three rounds at most. A failure ${launchTree.head} already has is not yours: leave it. When the diff does not settle whose it is, run the failing part in a temporary worktree of that commit; never stash. ${NO_COMMENTS_LINE} ${NO_COMMIT}`
+${output ? `Its output ends with:\n${output}\n\n` : ''}Repair what the run broke with the smallest behaviour-preserving fixes until the check passes, in three rounds at most. A failure ${input.originalHead ?? launchTree.head} already has is not yours: leave it. When the diff does not settle whose it is, run the failing part in a temporary worktree of that commit; never stash. ${NO_COMMENTS_LINE} ${NO_COMMIT}`
 }
 
 function topDir(path) {
@@ -966,7 +966,7 @@ if (commit.clean) {
   dropUndone(commit.files)
   allChanges.splice(0, Infinity, ...allChanges.filter(c => c.files?.some(f => commit.files.includes(f))))
 }
-const accountedFiles = new Set([...allChanges, ...seedChanges].flatMap(c => c.files ?? []))
+const accountedFiles = new Set([...allChanges, ...seedChanges].flatMap(c => c.files ?? []).filter(f => known.has(f)))
 const unaccountedFiles = commit.files.filter(f => !everyRoundRead || unreportedEdits.has(f) || lateEdits.includes(f) || !accountedFiles.has(f))
 
 const sourceTouched = commit.files.filter(f => !EXCLUDE_RE.test(f))
@@ -1020,7 +1020,7 @@ if (!input.skipComments && closingSkipped && commentFiles.length) say(`The closi
 if (closingError) say(`The closing comment pass failed (${closingError}), so the comments the appliers wrote may still be in the tree.`)
 if (closingComments?.commit && !closingComments.commit.clean) say(`The closing comment pass's commit is incomplete or could not be read: ${closingComments.commit.reason}.`, true)
 if (seedFailed.length) say(`${seedFailed.length} seed(s) were not applied, or only in part: \`seeds.failed\` gives each reason.`)
-if (unaccountedFiles.length) say(`The commit changes these files beyond what any applier reported (one died or reported too little, or the check, its fix-up or a commit hook edited them), so read their diff: ${paths(unaccountedFiles)}.`, true)
+if (unaccountedFiles.length) say(`No finder read the last edits of these files (an applier died or reported too little, simplify does not read such files, or the check, its fix-up or a commit hook edited them), so read their diff: ${paths(unaccountedFiles)}.`, true)
 if (!commit.clean) say(`The run's commit is incomplete or could not be read, so some of its changes may sit uncommitted in the working tree: ${commit.reason}.`, true)
 if (unanalyzedFiles.length) {
   say(`These files were never analysed because their batch's agents kept dying or were skipped${stopReason.startsWith('all-batches-abandoned') ? '' : ', so the rest of the scope could still converge'}: ${paths(unanalyzedFiles)}.`)
@@ -1058,7 +1058,7 @@ const finished = (pass) => !pass || (pass.commit?.clean !== false && !pass.deadB
 
 return {
   // Whether the scope is done, so that a next run may start from `head`.
-  complete: stopReason === 'converged' && commit.clean && !unverified && !outstandingFailures.length && !unanalyzedFiles.length && !abandonedAfterProgress.length && !closingError && finished(openingComments) && finished(closingComments),
+  complete: stopReason === 'converged' && commit.clean && !unverified && !outstandingFailures.length && !seedFailed.length && !unanalyzedFiles.length && !abandonedAfterProgress.length && !closingError && finished(openingComments) && finished(closingComments),
   iterations,
   sweeps,
   stopReason,

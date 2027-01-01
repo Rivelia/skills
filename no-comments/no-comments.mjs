@@ -231,7 +231,7 @@ A comment pass has just stripped comments and reshaped code here, uncommitted, a
 
 ${CHECK_CMD}
 
-${output ? `Its output ends with:\n${output}\n\n` : ''}Repair what the pass broke with the smallest behaviour-preserving fixes until the check passes, in three rounds at most. A failure HEAD already has is not yours: leave it. When the diff does not settle whose it is, run the failing part in a temporary worktree of HEAD; never stash. ${NO_COMMENTS_LINE} ${NO_COMMIT}`
+${output ? `Its output ends with:\n${output}\n\n` : ''}Repair what the pass broke with the smallest behaviour-preserving fixes until the check passes, in three rounds at most. A failure ${input.originalHead ?? 'HEAD'} already has is not yours: leave it. When the diff does not settle whose it is, run the failing part in a temporary worktree of that commit; never stash. ${NO_COMMENTS_LINE} ${NO_COMMIT}`
 }
 
 function commitPrompt(summary, ranChecks) {

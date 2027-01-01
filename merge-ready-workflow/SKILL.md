@@ -29,14 +29,14 @@ One Workflow, [merge-ready.mjs](merge-ready.mjs), does all of it and commits eve
 4. **Describe the project.**
    - `context`: the stack, where the agent docs, ADRs and domain docs live, and the commit-message convention. Never a guess about the diff's risks: every finder would read it and bring it back as a finding.
    - `intent`: what the user told you the diff deliberately does, verbatim. The agents read the author's commit messages themselves.
-   - `checks`: the typecheck, lint and per-file test commands an agent runs on what it touched, never a watch mode. Confirm each exists.
+   - `checks`, one string: the typecheck, lint and per-file test commands an agent runs on what it touched, never a watch mode. Confirm each exists.
    - `checkCmd`: one non-interactive command for the whole project, preferably typecheck `&&` tests. Confirm it exists; do not run it, the workflow does when it needs to.
    - `pruneExts`: the repo's source extensions that carry comments, e.g. `[".ts", ".svelte"]`, whatever the diff holds.
    - `excludePattern`, only when the default lets build output, generated or vendored code of this repo through: a JavaScript regex that replaces `DEFAULT_EXCLUDE` in `simplify.mjs`, so start from it.
 
    `context` and `pruneExts` are required; omit anything else you cannot find or trust.
 
-5. **Launch** with real JSON arrays, never a file list:
+5. **Launch**, with `pruneExts` a real JSON array and never a file list:
 
    ```
    Workflow({

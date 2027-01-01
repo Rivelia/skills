@@ -580,7 +580,7 @@ async function commentPass(mode, files, base, tag) {
   const commentArgs = { mode, root: ROOT, files: candidates, lines: lines || {}, context: input.context, tag }
   if (base) commentArgs.base = base
   if (CHECKS) commentArgs.checks = CHECKS
-  if (CHECK_CMD && mode === 'full') commentArgs.checkCmd = CHECK_CMD
+  if (CHECK_CMD && mode === 'full') Object.assign(commentArgs, { checkCmd: CHECK_CMD, originalHead: loopBase })
   commentArgs.model = MODEL
   const { result, error } = await runChild(input.noCommentsScript, commentArgs, `${tag} comment pass`)
   if (result) {
@@ -746,11 +746,11 @@ async function autoRedesign(round, proposal) {
     () => run(consPrompt(proposal), { label: `redesign skeptic ${proposal.file} @${round}`, phase: 'Design', schema: CONS_SCHEMA, ...DESIGN_OPTS }),
     () => runCheck(CHECK_CMD, `check before redesign @${round}`, 'Design'),
   ])
+  const start = (await sh('git reset -q --hard HEAD && git clean -fdq && git rev-parse HEAD', `HEAD before redesign @${round}`, 'Design'))?.out.trim()
+  if (!/^[0-9a-f]{40,64}$/.test(start || '')) return { applied: false, why: 'the tree could not be restored after the check before it', dirty: ['(restore failed: run git status)'] }
   if (!skeptic) return { applied: false, why: 'the skeptic died' }
   if (skeptic.cons.length) return { applied: false, why: `the skeptic found costs: ${skeptic.cons.join('; ')}` }
   if (!baseline?.passed) return { applied: false, why: baseline ? 'the check already fails without it' : 'the check before the redesign could not run' }
-  const start = (await sh('git reset -q --hard HEAD && git clean -fdq && git rev-parse HEAD', `HEAD before redesign @${round}`, 'Design'))?.out.trim()
-  if (!/^[0-9a-f]{40,64}$/.test(start || '')) return { applied: false, why: 'the tree could not be read before it' }
 
   const impl = await run(redesignPrompt(proposal), { label: `redesign ${proposal.file} @${round}`, phase: 'Design', ...REDESIGN_OPTS, schema: REDESIGN_SCHEMA })
   const diff = await shLines(`${GIT} diff --no-renames --numstat ${start}\n${GIT} ls-files -o --exclude-standard | while IFS= read -r f; do echo "new $(awk 'END { print NR }' "$f") $f"; done`, `redesign diff @${round}`, 'Design')
@@ -1002,7 +1002,7 @@ if (stopReason !== 'converged') {
     phase('Simplify')
     const simplifyArgs = { scope: SCOPE, root: ROOT, pruneExts: input.pruneExts, skipComments: true, seeds: [...(sp.result ? sp.result.seeds : []), ...debt.refactors.map((r) => ({ kind: 'debt', ...r }))] }
     if (BASE) simplifyArgs.base = BASE
-    if (CHECK_CMD) simplifyArgs.checkCmd = CHECK_CMD
+    if (CHECK_CMD) Object.assign(simplifyArgs, { checkCmd: CHECK_CMD, originalHead: loopBase })
     if (input.excludePattern) simplifyArgs.excludePattern = EXCLUDE_PATTERN
     simplifyArgs.applyModel = MODEL
     const { result, error } = await runChild(input.simplifyScript, simplifyArgs, 'simplify workflow')
@@ -1035,7 +1035,7 @@ if (simplify.ran && !simplify.result.commit?.clean) {
       ...(ap.result?.fixFiles || []),
     ])].sort()
     if (!reshapeFiles.length) {
-      closingReview.skipped = 'no MUST KILL reshape or encoding landed since the last review round'
+      closingReview.skipped = 'nothing changed that needs one'
     } else {
       closingReview = { ran: true, skipped: null, error: null, files: reshapeFiles, review: null }
       phase('Scout')

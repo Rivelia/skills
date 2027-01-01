@@ -162,6 +162,13 @@ test('a file reported in a round where another applier died is unaccounted for',
   assert.deepEqual([result.stopReason, result.commit.files, result.unaccountedFiles], ['converged', ['a/x.ts'], ['a/x.ts']])
 })
 
+test('a reported file of a kind simplify does not read is unaccounted for', async (t) => {
+  const { r, args } = setUp(t)
+  const { result, labelled } = await runWorkflow('simplify', args, agents(r, { a: [[['a/x.ts', 'a/strings.json']]] }))
+  assert.ok(labelled(/^find:/).every((c) => !c.prompt.includes('strings.json')))
+  assert.deepEqual([result.commit.files, result.unaccountedFiles], [['a/strings.json', 'a/x.ts'], ['a/strings.json']])
+})
+
 test('a seed answered twice counts once, and as failed when either answer says so', async (t) => {
   const { r, args } = setUp(t, { seeds: [{ kind: 'must-kill', file: 'a/x.ts', symbol: 'x', description: 'odd' }, { kind: 'must-kill', file: 'b/y.ts', symbol: 'y', description: 'odd' }] })
   const play = agents(r, {})
@@ -189,6 +196,7 @@ test('a seed whose judge or applier never answers, or answers without it, is rep
     const play = agents(r, {})
     const { result } = await runWorkflow('simplify', args, (label, prompt) => (label.startsWith(stage) ? act() : play(label, prompt)))
     assert.deepEqual([result.seeds.applied.length, result.seeds.rejected.length, result.seeds.failed.map((s) => s.description)], [0, 0, ['x stays odd']])
+    assert.equal(result.complete, false)
   }
 })
 

@@ -235,6 +235,32 @@ test('a file a fix touched gets a finder even when the list of its files came ba
   assert.ok(labelled(/^sicko:.*@seeds/).some((c) => c.prompt.includes('- extra.ts')))
 })
 
+test('what the check wrote before a redesign its skeptic refuses is not left in the tree', async (t) => {
+  const { r, args } = setUp(t, { checkCmd: 'echo written > b.ts; echo out > out.txt' })
+  const again = [{ file: 'a.ts', severity: 'high' }]
+  const { result } = await runWorkflow('mergeReady', args, agents(r, [again, again, again], {
+    design: { verdict: 'redesign', reason: 'Shared.', design: 'Better.', replaces: [], revalidate: '', cons: [], files: ['a.ts'] },
+    extra: (label) => (label.startsWith('redesign skeptic') ? { cons: ['Slower.'] } : undefined),
+  }))
+  assert.deepEqual([result.stopReason, r.git('status', '--porcelain')], ['redesign-suggested', ''])
+})
+
+test('a check failure the review introduced is not taken for an old one by the stages after it', async (t) => {
+  const { r, args, loopStart } = setUp(t, { checkCmd: 'false' })
+  const proposal = { group: 'Code simplifications', files: ['b.ts'], description: 'Simplify it.' }
+  let proposed = false
+  const { labelled } = await runWorkflow('mergeReady', args, agents(r, [[{ file: 'a.ts', severity: 'low' }]], {
+    extra: (label) => {
+      if (/^find:\S/.test(label)) { const first = !proposed; proposed = true; return { findings: first ? [proposal] : [] } }
+      if (label.startsWith('judge:')) return { verdicts: [{ index: 0, approved: true, reason: '' }] }
+      if (label.startsWith('apply:')) { r.write('b.ts', 'let simpler = 1\n'); return { applied: [proposal], failed: [] } }
+      if (label === 'fix:simplify') return null
+      if (label === 'commit simplify') { r.commit('simplify'); return { discarded: [], problem: '' } }
+    },
+  }))
+  assert.ok(labelled(/^fix:simplify/)[0].prompt.includes(`A failure ${loopStart} already has`))
+})
+
 test('a line with no newline at its end counts in a redesign', async (t) => {
   const { r, args } = setUp(t, { checkCmd: 'true' })
   const again = [{ file: 'a.ts', severity: 'high' }]

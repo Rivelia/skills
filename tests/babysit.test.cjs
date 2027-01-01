@@ -37,6 +37,19 @@ test('a rebase that only moves the changes of the MR alters no file', (t) => {
   assert.deepEqual(altered(t, (r) => { everyKind(r); r.commit('mine') }, (r) => r.write('b c.ts', `top\n${LINES}`)), [])
 })
 
+test('the files are named whole whatever their letters and the prefixes git is set to', (t) => {
+  const change = (r) => {
+    r.git('config', 'diff.noprefix', 'true')
+    r.write('src/café.ts', 'mine\n')
+    r.commit('mine')
+  }
+  const target = (r) => {
+    r.git('cherry-pick', 'mr')
+    r.git('revert', '--no-edit', 'HEAD')
+  }
+  assert.deepEqual(altered(t, change, target), ['src/café.ts'])
+})
+
 test('what a rebase drops of a merge commit is listed, text, binary and mode', (t) => {
   const change = (r, main) => {
     r.write('a.ts', LINES.replace('5', 'mine'))

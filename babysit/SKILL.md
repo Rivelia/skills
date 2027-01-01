@@ -20,7 +20,7 @@ Fetch first. The MR whose source branch the session has checked out runs in plac
 When `detailed_merge_status` is `need_rebase` or `conflict`, first rebase onto the target branch, asking the user about a conflict that needs a judgement call. Then compare the MR's own changes before and after:
 
 ```bash
-own() { git diff -U0 --binary --no-renames $1 $2 | awk '/^diff --git / { f = substr($0, length($0) / 2 + 9) } !/^(index|@@) / { print f "\t" $0 }'; }
+own() { git -c core.quotePath=false diff --default-prefix -U0 --binary --no-renames $1 $2 | awk '/^diff --git / { f = substr($0, length($0) / 2 + 9) } !/^(index|@@) / { print f "\t" $0 }'; }
 diff <(own <old base> <old HEAD>) <(own <base> HEAD) | cut -sf1 | cut -c3- | sort -u
 ```
 
@@ -44,7 +44,7 @@ Apply a `not_fixed` or `reverted` finding that comes with a concrete plan yourse
 
 ## 4. Push
 
-Push only a HEAD that a merge-ready run, or the rebase review below, ended on. Any later commit first goes through a new run whose scope is that HEAD, so it covers only what is unseen: a finding's plan, a change from the user's answer, your own fix to the run's output, a pipeline fix. Read its result as in step 3; checks and browser verification do not replace it. After a rebase, the files step 2 lists get a narrower review instead: follow [adversarial-review-workflow](../adversarial-review-workflow/SKILL.md) with scope `branch`, the `base` of step 3 and a single dimension holding only those files. Its `focus` is to compare `git diff <old base> <old HEAD>` with `git diff <base> HEAD` over them: a change of the MR that the rebase dropped is a defect the second no longer shows. Treat its findings as in step 3, and hold on any `possiblyDirty`, `finderFailures` or `agent_failed`. Only two things need no run: a rebase for which step 2 lists none, and a lint, formatting or syntax fix that leaves behaviour unchanged.
+Push only a HEAD that a merge-ready run, or the rebase review below, ended on. Any later commit first goes through a new run whose scope is that HEAD, so it covers only what is unseen: a finding's plan, a change from the user's answer, your own fix to the run's output, a pipeline fix. Read its result as in step 3; checks and browser verification do not replace it. After a rebase, the files step 2 lists get a narrower review instead: follow [adversarial-review-workflow](../adversarial-review-workflow/SKILL.md) with scope `branch`, the `base` of step 3 and a single dimension holding only those files. Add to its `context`, which every agent reads: compare `git diff <old base> <old HEAD>` with `git diff <base> HEAD`, and count a change of the MR that the rebase dropped as a defect this branch introduces, though its diff no longer shows it. Treat its findings as in step 3, and hold on any `possiblyDirty`, `finderFailures` or `agent_failed`. Only two things need no run: a rebase for which step 2 lists none, and a lint, formatting or syntax fix that leaves behaviour unchanged.
 
 Push with the hooks, never `--no-verify`. A pre-push hook running the whole suite can time out while other workflows load the machine: rerun each failing file alone. When it passes and the diff does not touch it, push again, waiting for the load to drop if need be. When it fails alone too, fix it in the MR's worktree.
 
