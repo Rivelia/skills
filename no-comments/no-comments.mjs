@@ -297,7 +297,7 @@ const utf8Length = (s) => encodeURIComponent(s).replace(/%../g, '-').length
 // Reads an output too long to come back in one piece, checking that every part arrives whole.
 async function shLines(cmd, label, phaseName) {
   const listed = await sh(`f=$(mktemp) || exit\n{\n${cmd}\n} > "$f" || { rm -f "$f"; exit 1; }\necho "file $f"\nLC_ALL=C awk -v max=${(await hasDirectShell()) ? 12000 : 2500} '{ l = length($0) + 1; if (n && b + l > max) { print s, NR - 1, b; n = 0; b = 0 } if (!n) s = NR; n++; b += l } END { if (n) print s, NR, b; print "lines", NR }' "$f"`, label, phaseName)
-  const file = /^file (\/\S+)$/m.exec(listed?.out || '')?.[1]
+  const file = /^file (\/[\w./-]+)$/m.exec(listed?.out || '')?.[1]
   if (!file) return null
   const ranges = [...listed.out.matchAll(/^(\d+) (\d+) (\d+)$/gm)].map((m) => m.slice(1).map(Number))
   const listedLines = ranges.reduce((last, [start, end]) => (start === last + 1 ? end : NaN), 0)

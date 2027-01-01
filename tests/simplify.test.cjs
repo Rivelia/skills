@@ -151,6 +151,17 @@ test('an edit a dying applier made outside its files is unaccounted for, even in
   assert.deepEqual([result.stopReason, result.unaccountedFiles], ['converged', ['a/x.ts']])
 })
 
+test('a file reported in a round where another applier died is unaccounted for', async (t) => {
+  const { r, args } = setUp(t)
+  const play = agents(r, { a: [[['a/x.ts']]], b: [[['a/x.ts', 'b/y.ts']]] })
+  const { result } = await runWorkflow('simplify', args, (label, prompt) => {
+    if (label !== 'apply:b@1') return play(label, prompt)
+    r.write('a/x.ts', `${r.read('a/x.ts')}let half = 1\n`)
+    return null
+  })
+  assert.deepEqual([result.stopReason, result.commit.files, result.unaccountedFiles], ['converged', ['a/x.ts'], ['a/x.ts']])
+})
+
 test('a seed answered twice counts once, and as failed when either answer says so', async (t) => {
   const { r, args } = setUp(t, { seeds: [{ kind: 'must-kill', file: 'a/x.ts', symbol: 'x', description: 'odd' }, { kind: 'must-kill', file: 'b/y.ts', symbol: 'y', description: 'odd' }] })
   const play = agents(r, {})
