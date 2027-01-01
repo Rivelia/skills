@@ -476,6 +476,7 @@ let treeEdited = false
 let roundApplierDispatched = false
 let lastTreeHash = startHash
 const unreportedEdits = new Set()
+let everyRoundRead = true
 let proposedTotal = 0
 let approvedTotal = 0
 
@@ -686,18 +687,16 @@ if (seeds.length) {
       seedDispatched = true
       return applySerially(() => run(seedApplyPrompt(approved), { label: `apply:seeds ${prev.name}`, phase: 'Seeds', schema: SEED_APPLY_SCHEMA, ...seedApplyOpts })).then((r) => {
         if (!r) return
-        for (const a of r.applied) {
-          const seed = approved.find(x => x.index === a.index)
-          if (!seed) continue
+        for (const seed of approved) {
+          const a = r.applied.find(x => x.index === seed.index)
+          const f = r.failed.find(x => x.index === seed.index)
+          if (f) seedFailed.push({ ...seed, reason: f.reason })
+          if (f || !a) continue
           if (seed.kind === 'constraint' && (a.kind === 'reshape' || !a.where.trim())) {
             seedFailed.push({ ...seed, reason: `the applier named nothing that enforces it: ${a.description}` })
             continue
           }
           seedChanges.push({ index: seed.index, kind: seed.kind, file: seed.file, symbol: seed.symbol, seed: seed.description, description: a.description, files: a.files, enforcedBy: seed.kind === 'constraint' ? { kind: a.kind, where: a.where } : null })
-        }
-        for (const f of r.failed) {
-          const seed = approved.find(x => x.index === f.index)
-          if (seed) seedFailed.push({ ...seed, reason: f.reason })
         }
       })
     },
@@ -827,8 +826,7 @@ while (true) {
         schema: APPLY_SCHEMA,
         ...applyOpts,
       })).then(r => {
-        if (!r) for (const f of approvedFiles) unreportedEdits.add(f)
-        return { status: 'applied', proposed: prev.findings.length, approved: approved.length, rejected, report: r, files: approvedFiles }
+        return { status: 'applied', proposed: prev.findings.length, approved: approved.length, rejected, report: r }
       })
     },
   )
@@ -903,9 +901,13 @@ while (true) {
     log(`round ${iterations}: the tree could not be hashed, so convergence cannot be confirmed; stopping and reporting the work done so far`)
     break
   }
+  let unreported = []
   if (treeHash !== lastTreeHash) {
     const reported = new Set(allChanges.slice(changesBefore).flatMap(c => c.files ?? []))
-    for (const f of results.flatMap(r => r?.files ?? [])) if (!reported.has(f)) unreportedEdits.add(f)
+    const moved = lastTreeHash && await shLines(`${GIT} diff --name-only --no-renames ${lastTreeHash} ${treeHash}`, `list changes@${iterations}`, 'Apply')
+    if (!moved) everyRoundRead = false
+    unreported = (moved || []).filter(f => !reported.has(f))
+    for (const f of unreported) unreportedEdits.add(f)
   }
   lastTreeHash = treeHash
   if (globalSeen.has(treeHash)) {
@@ -916,7 +918,6 @@ while (true) {
     globalSeen.set(treeHash, allChanges.length)
     for (const f of roundFiles) changedSinceSweep.add(f)
     log(`round ${iterations}: tree changed (${roundApplied} changes applied)`)
-    const unreported = targets.filter((b, i) => results[i]?.status === 'applied' && !results[i].report?.applied?.length).flatMap(b => b.files)
     for (const b of batches) if (b.status === 'settled' && b.files.some(f => unreported.includes(f))) b.status = 'active'
   }
 }
@@ -964,7 +965,7 @@ if (commit.clean) {
   allChanges.splice(0, Infinity, ...allChanges.filter(c => c.files?.some(f => commit.files.includes(f))))
 }
 const accountedFiles = new Set([...allChanges, ...seedChanges].flatMap(c => c.files ?? []))
-const unaccountedFiles = commit.files.filter(f => unreportedEdits.has(f) || lateEdits.includes(f) || !accountedFiles.has(f))
+const unaccountedFiles = commit.files.filter(f => !everyRoundRead || unreportedEdits.has(f) || lateEdits.includes(f) || !accountedFiles.has(f))
 
 const sourceTouched = commit.files.filter(f => !EXCLUDE_RE.test(f))
 const commentFiles = sourceTouched.filter(f => PRUNE_EXTS.some((e) => f.endsWith(e)))
@@ -1051,9 +1052,11 @@ function firstSentence(text) {
   return first.length > 300 ? `${first.slice(0, 300)}…` : first
 }
 
+const finished = (pass) => !pass || (pass.commit?.clean !== false && !pass.deadBatches.length && !pass.revertedBatches.length)
+
 return {
   // Whether the scope is done, so that a next run may start from `head`.
-  complete: stopReason === 'converged' && commit.clean && !unverified && !outstandingFailures.length && !unanalyzedFiles.length && !abandonedAfterProgress.length && !closingError && closingComments?.commit.clean !== false,
+  complete: stopReason === 'converged' && commit.clean && !unverified && !outstandingFailures.length && !unanalyzedFiles.length && !abandonedAfterProgress.length && !closingError && finished(openingComments) && finished(closingComments),
   iterations,
   sweeps,
   stopReason,

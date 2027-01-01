@@ -229,9 +229,26 @@ test('a redesign its implementer committed is still gated and undone, and what t
 test('a file a fix touched gets a finder even when the list of its files came back cut', async (t) => {
   const { r, args } = setUp(t)
   const { labelled } = await runWorkflow('mergeReady', args, agents(r, [[{ file: 'a.ts', severity: 'high' }], []], {
-    extra: (label) => { if (label.startsWith('implement')) r.write('extra.ts', 'let extra = 1\n') },
+    extra: (label) => { if (label.startsWith('implement')) r.write('extra.ts', 'let extra = 1 // why\n') },
   }), { direct: false, relayed: (label, output) => (label.startsWith('cleanup after') ? output.replace(/^file extra\.ts\n/m, '') : output) })
   assert.ok(labelled(/^find: extra\.ts/).length > 0)
+  assert.ok(labelled(/^sicko:.*@seeds/).some((c) => c.prompt.includes('- extra.ts')))
+})
+
+test('a line with no newline at its end counts in a redesign', async (t) => {
+  const { r, args } = setUp(t, { checkCmd: 'true' })
+  const again = [{ file: 'a.ts', severity: 'high' }]
+  const { result } = await runWorkflow('mergeReady', args, agents(r, [again, again, again], {
+    design: { verdict: 'redesign', reason: 'Shared.', design: 'Better.', replaces: [], revalidate: '', cons: [], files: ['a.ts', 'new.ts'] },
+    fixText: (n) => `let v = ${n}\nlet w = 1\n`,
+    extra: (label) => {
+      if (label.startsWith('redesign skeptic')) return { cons: [] }
+      if (label.startsWith('redesign a.ts')) { r.write('a.ts', 'redesigned\n'); r.write('new.ts', 'let moved = 1'); return { done: true, reason: '' } }
+    },
+  }))
+  const { auto } = result.designReviews[0]
+  assert.equal(auto.applied, false)
+  assert.match(auto.why, /it adds 0 net line/)
 })
 
 test('a file a commit hook adds to a redesign gets a finder', async (t) => {

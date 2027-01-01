@@ -13,7 +13,7 @@ One Workflow, [simplify.mjs](simplify.mjs), does all of it, lists the files itse
 
    `base` is the commit bounding the diff:
    - `uncommitted`: `git rev-parse HEAD`.
-   - `branch`: `git merge-base HEAD "$(git symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null || echo main)"`.
+   - `branch`: `git merge-base HEAD "$(git symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null || git rev-parse --verify -q --abbrev-ref origin/main || echo main)"`.
    - `unpushed`: `git merge-base HEAD @{upstream}`; without an upstream, ask which remote ref bounds the work.
    - `since`: the sha the commit-ish resolves to, which must be an ancestor of HEAD.
    - `codebase`: none.

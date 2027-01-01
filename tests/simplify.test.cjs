@@ -140,6 +140,29 @@ test('an edit left by an applier that reported failure is unaccounted for, even 
   assert.deepEqual([result.stopReason, result.changesApplied, result.unaccountedFiles], ['converged', 1, ['a/x.ts']])
 })
 
+test('an edit a dying applier made outside its files is unaccounted for, even in a file reported before', async (t) => {
+  const { r, args } = setUp(t)
+  const play = agents(r, { a: [[['a/x.ts']]], b: [[['b/y.ts']], [['b/y.ts']]] })
+  const { result } = await runWorkflow('simplify', args, (label, prompt) => {
+    if (label !== 'apply:b@2') return play(label, prompt)
+    r.write('a/x.ts', 'let half = 1\n')
+    return null
+  })
+  assert.deepEqual([result.stopReason, result.unaccountedFiles], ['converged', ['a/x.ts']])
+})
+
+test('a seed answered twice counts once, and as failed when either answer says so', async (t) => {
+  const { r, args } = setUp(t, { seeds: [{ kind: 'must-kill', file: 'a/x.ts', symbol: 'x', description: 'odd' }, { kind: 'must-kill', file: 'b/y.ts', symbol: 'y', description: 'odd' }] })
+  const play = agents(r, {})
+  const { result } = await runWorkflow('simplify', args, (label, prompt) => {
+    const answer = play(label, prompt)
+    if (label.startsWith('apply:seeds a')) return { applied: [...answer.applied, ...answer.applied], failed: [] }
+    if (label.startsWith('apply:seeds b')) return { applied: answer.applied, failed: [{ index: answer.applied[0].index, reason: 'Unsafe.' }] }
+    return answer
+  })
+  assert.deepEqual([result.seeds.applied.map((s) => s.file), result.seeds.failed.map((s) => s.reason)], [['a/x.ts'], ['Unsafe.']])
+})
+
 test('what a commit hook rewrites is unaccounted for, without a check command too', async (t) => {
   const { r, args } = setUp(t)
   r.write('.git/hooks/pre-commit', '#!/bin/sh\necho "let hooked = 1" >> a/x.ts\ngit add a/x.ts\n')
@@ -339,6 +362,15 @@ test('a diff git cannot make fails the launch instead of emptying the scope', as
   const { args } = setUp(t, { base: 'a'.repeat(40) })
   const { result } = await runWorkflow('simplify', args, () => { throw new Error('no agent expected') })
   assert.equal(result.skipped, 'prepare-failed')
+})
+
+test('a run whose comment pass died is not complete', async (t) => {
+  const { r, args } = setUp(t)
+  r.write('b/y.ts', 'let y = 1 // why\n')
+  r.commit('comment')
+  delete args.skipComments
+  const { result } = await runWorkflow('simplify', { ...args, noCommentsScript: SCRIPTS.noComments }, (label, prompt) => (label.startsWith('sicko') ? null : agents(r, {})(label, prompt)))
+  assert.deepEqual([result.stopReason, result.commit.clean, result.complete], ['converged', true, false])
 })
 
 test('a run is complete only when its closing comment pass is too', async (t) => {

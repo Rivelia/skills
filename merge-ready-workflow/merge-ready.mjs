@@ -237,7 +237,7 @@ Commit everything \`git status\` lists, in one commit following the project's co
 function designPrompt(file, fixes) {
   return `${blocks(CONTEXT, READ_ONLY, intentText())}
 
-You are the design reviewer of a looping code review: finders attack the code as it stands, implementers make the smallest change that closes each finding, and nobody sees the history. ${file} took a fix that changed production behaviour in each of the last ${CHURN_ROUNDS} rounds:
+You are the design reviewer of a looping code review: finders attack the code as it stands, and implementers make the smallest change that closes each finding. ${file} took a fix that changed production behaviour in each of the last ${CHURN_ROUNDS} rounds:
 ${fixes.map((f) => `- round ${f.round}, ${f.commitSha}, [${f.severity}] ${f.title} (${f.file}:${f.line})`).join('\n')}${LOOP_START ? `\nThe author's version is \`git show ${shellQuote(`${LOOP_START.slice(0, 9)}:${file}`)}\`.` : ''}
 
 Decide whether these defects share a cause in how the code represents or divides its work, so that each patch exposes the next: structured data turned into text and parsed back, state split across flags that must agree, a seam where the data has none. Answer redesign when a different design makes the whole family impossible, local when they are independent and merely share a file. What the author's intent delivers is settled; the mechanism is yours to replace.`
@@ -753,7 +753,7 @@ async function autoRedesign(round, proposal) {
   if (!/^[0-9a-f]{40,64}$/.test(start || '')) return { applied: false, why: 'the tree could not be read before it' }
 
   const impl = await run(redesignPrompt(proposal), { label: `redesign ${proposal.file} @${round}`, phase: 'Design', ...REDESIGN_OPTS, schema: REDESIGN_SCHEMA })
-  const diff = await shLines(`${GIT} diff --no-renames --numstat ${start}\n${GIT} ls-files -o --exclude-standard | while IFS= read -r f; do echo "new $(($(wc -l < "$f"))) $f"; done`, `redesign diff @${round}`, 'Design')
+  const diff = await shLines(`${GIT} diff --no-renames --numstat ${start}\n${GIT} ls-files -o --exclude-standard | while IFS= read -r f; do echo "new $(awk 'END { print NR }' "$f") $f"; done`, `redesign diff @${round}`, 'Design')
   const changes = diff && parseRedesignDiff(diff)
   let why = !impl ? 'the implementer died' : !impl.done ? `the implementer gave up: ${impl.reason}` : !changes ? 'its diff could not be read' : redesignGate(proposal, changes)
   if (!why) {
@@ -786,7 +786,6 @@ function trimmedReview(review) {
   }
 }
 
-const backgroundTriages = []
 let confirmNext = false
 
 let openingComments = null
@@ -938,7 +937,6 @@ for (let round = 1; launch && !stopReason && round <= MAX_ROUNDS; round++) {
     }
   }
   if (reasons.length) {
-    backgroundTriages.push(triaged)
     log(`round ${round}: ${resolved} issue(s) resolved by ${counts.finders} finder(s); another round because ${reasons.join('; ')}${candidates.length ? '; the triage runs beside it' : ''}`)
     continue
   }
@@ -988,8 +986,9 @@ if (stopReason !== 'converged') {
   log(`simplify skipped: the review loop ended on ${stopReason}`)
 } else {
   phase('Comments')
+  const fixedFiles = allFixes.length ? await filesTheLoopChanged() : []
   const [sp, debt] = await parallel([
-    () => commentPass('flags', allFixes.flatMap((f) => f.files || []), passBase, 'seeds'),
+    () => commentPass('flags', fixedFiles, passBase, 'seeds'),
     () => reviewDebt(),
   ])
   debtReview = debt
@@ -1076,7 +1075,7 @@ if (simplify.ran && !simplify.result.commit?.clean) {
   }
 }
 
-await Promise.all(backgroundTriages)
+await Promise.all(triages.values())
 
 if (!closingReview.ran && !closingReview.skipped) {
   closingReview.skipped = closingSkipped || `simplify did not run (${simplify.skipped})`
