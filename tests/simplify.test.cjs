@@ -169,6 +169,32 @@ test('a reported file of a kind simplify does not read is unaccounted for', asyn
   assert.deepEqual([result.commit.files, result.unaccountedFiles], [['a/strings.json', 'a/x.ts'], ['a/strings.json']])
 })
 
+test('a commit that leaves out a file git ignores is not clean', async (t) => {
+  const { r, args } = setUp(t)
+  r.write('.gitignore', 'helpers/\n')
+  r.commit('ignore')
+  const { result } = await runWorkflow('simplify', args, agents(r, { a: [[['a/x.ts', 'helpers/h.ts']]] }))
+  assert.deepEqual([result.commit.files, result.commit.clean, result.complete], [['a/x.ts'], false, false])
+  assert.match(result.commit.reason, /helpers\/h\.ts/)
+})
+
+test('a proposal its judge both approves and rejects is not applied', async (t) => {
+  const { r, args } = setUp(t)
+  const play = agents(r, { a: [[['a/x.ts']]] })
+  const { result, labelled } = await runWorkflow('simplify', args, (label, prompt) => {
+    const answer = play(label, prompt)
+    return label.startsWith('judge') ? { verdicts: [...answer.verdicts, { index: 0, approved: false, reason: 'Unsafe.' }] } : answer
+  })
+  assert.deepEqual([labelled(/^apply:/).length, result.rejectedFindings.map((f) => f.reason)], [0, ['Unsafe.']])
+})
+
+test('a tree whose dirty file the relay leaves out is not taken for clean', async (t) => {
+  const { r, args } = setUp(t)
+  r.write('mine.ts', 'let mine = 1\n')
+  const { result } = await runWorkflow('simplify', args, agents(r, {}), { direct: false, relayed: (label, output) => (label.startsWith('read tree') ? output.replace(/^dirty .*\n/m, '') : output) })
+  assert.equal(result.skipped, 'prepare-failed')
+})
+
 test('a seed answered twice counts once, and as failed when either answer says so', async (t) => {
   const { r, args } = setUp(t, { seeds: [{ kind: 'must-kill', file: 'a/x.ts', symbol: 'x', description: 'odd' }, { kind: 'must-kill', file: 'b/y.ts', symbol: 'y', description: 'odd' }] })
   const play = agents(r, {})

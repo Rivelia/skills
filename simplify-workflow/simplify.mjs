@@ -221,10 +221,10 @@ async function runCheck(command, label, phaseName) {
 }
 
 async function readTree(label, phaseName = 'Commit') {
-  const r = await sh(`echo "head $(git rev-parse HEAD)"\ngit -c core.quotePath=false status --porcelain --untracked-files=all | head -n 100 | sed 's/^/dirty /'`, label, phaseName)
+  const r = await sh(`echo "head $(git rev-parse HEAD)"\ns=$(git -c core.quotePath=false status --porcelain --untracked-files=all) && printf '%s\\n' "\${s:-nothing}" | head -n 100 | sed 's/^/dirty /'`, label, phaseName)
   const after = (word) => r.out.split('\n').filter((l) => l.startsWith(`${word} `)).map((l) => l.slice(word.length + 1))
-  const head = r && after('head')[0]
-  return /^[0-9a-f]{40,64}$/.test(head || '') ? { head, dirty: after('dirty').map((l) => l.slice(3)) } : null
+  const [head, dirty] = r ? [after('head')[0], after('dirty')] : []
+  return /^[0-9a-f]{40,64}$/.test(head || '') && dirty.length ? { head, dirty: dirty[0] === 'nothing' ? [] : dirty.map((l) => l.slice(3)) } : null
 }
 
 // Records the working tree as a git tree, to tell later edits from the ones before it.
@@ -623,6 +623,12 @@ function assignNewFile(path) {
   }
 }
 
+// One verdict that rejects an item outweighs any that approves it.
+function verdictOn({ verdicts }, index) {
+  const own = verdicts.filter(v => v.index === index)
+  return own.find(v => !v.approved) ?? own[0]
+}
+
 function serialQueue() {
   let tail = Promise.resolve()
   return (task) => {
@@ -677,7 +683,7 @@ if (seeds.length) {
       if (!prev.verdicts) return null
       const approved = []
       prev.list.forEach((seed, i) => {
-        const v = prev.verdicts.verdicts.find(x => x.index === i)
+        const v = verdictOn(prev.verdicts, i)
         if (v?.approved) approved.push(seed)
         else seedRejected.push({ ...seed, reason: v?.reason ?? 'no verdict returned' })
       })
@@ -807,7 +813,7 @@ while (true) {
       const approved = []
       const rejected = []
       prev.findings.forEach((finding, i) => {
-        const verdict = prev.verdicts.verdicts.find(v => v.index === i)
+        const verdict = verdictOn(prev.verdicts, i)
         if (verdict?.approved) {
           approved.push(finding)
         } else {
@@ -962,6 +968,10 @@ const { commit, head: committedHead } = await commitTree(commitPrompt(commitSumm
 let head = committedHead
 log(commit.committed ? `simplify committed as ${commit.commitSha} (${commit.files.length} file(s))` : `simplify committed nothing: ${commit.reason}`)
 const lateEdits = await changedAfter(lastTreeHash, commit, 'list late edits')
+// Git leaves out a new file it ignores without a word, though the rest may need it.
+const uncommitted = commit.clean ? [...new Set([...allChanges, ...seedChanges].flatMap(c => c.files ?? []))].filter(f => !EXCLUDE_RE.test(f) && !commit.files.includes(f)) : []
+const ignored = uncommitted.length ? await shLines(`git -c core.quotePath=false --literal-pathspecs ls-files -o -i --exclude-standard -- ${uncommitted.map(shellQuote).join(' ')}`, 'list ignored files', 'Commit') : []
+if (!ignored || ignored.length) Object.assign(commit, { clean: false, reason: ignored ? `git ignores ${ignored.join(', ')}` : 'whether git ignores a file it needs could not be read' })
 if (commit.clean) {
   dropUndone(commit.files)
   allChanges.splice(0, Infinity, ...allChanges.filter(c => c.files?.some(f => commit.files.includes(f))))
@@ -1020,7 +1030,7 @@ if (!input.skipComments && closingSkipped && commentFiles.length) say(`The closi
 if (closingError) say(`The closing comment pass failed (${closingError}), so the comments the appliers wrote may still be in the tree.`)
 if (closingComments?.commit && !closingComments.commit.clean) say(`The closing comment pass's commit is incomplete or could not be read: ${closingComments.commit.reason}.`, true)
 if (seedFailed.length) say(`${seedFailed.length} seed(s) were not applied, or only in part: \`seeds.failed\` gives each reason.`)
-if (unaccountedFiles.length) say(`No finder read the last edits of these files (an applier died or reported too little, simplify does not read such files, or the check, its fix-up or a commit hook edited them), so read their diff: ${paths(unaccountedFiles)}.`, true)
+if (unaccountedFiles.length) say(`Read the diff of these files, where an applier died or reported too little, which simplify does not read, or which the check, its fix-up or a commit hook edited: ${paths(unaccountedFiles)}.`, true)
 if (!commit.clean) say(`The run's commit is incomplete or could not be read, so some of its changes may sit uncommitted in the working tree: ${commit.reason}.`, true)
 if (unanalyzedFiles.length) {
   say(`These files were never analysed because their batch's agents kept dying or were skipped${stopReason.startsWith('all-batches-abandoned') ? '' : ', so the rest of the scope could still converge'}: ${paths(unanalyzedFiles)}.`)

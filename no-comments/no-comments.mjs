@@ -337,10 +337,10 @@ async function runCheck(command, label, phaseName) {
 }
 
 async function readTree(label, phaseName = 'Commit') {
-  const r = await sh(`echo "head $(git rev-parse HEAD)"\ngit -c core.quotePath=false status --porcelain --untracked-files=all | head -n 100 | sed 's/^/dirty /'`, label, phaseName)
+  const r = await sh(`echo "head $(git rev-parse HEAD)"\ns=$(git -c core.quotePath=false status --porcelain --untracked-files=all) && printf '%s\\n' "\${s:-nothing}" | head -n 100 | sed 's/^/dirty /'`, label, phaseName)
   const after = (word) => r.out.split('\n').filter((l) => l.startsWith(`${word} `)).map((l) => l.slice(word.length + 1))
-  const head = r && after('head')[0]
-  return /^[0-9a-f]{40,64}$/.test(head || '') ? { head, dirty: after('dirty').map((l) => l.slice(3)) } : null
+  const [head, dirty] = r ? [after('head')[0], after('dirty')] : []
+  return /^[0-9a-f]{40,64}$/.test(head || '') && dirty.length ? { head, dirty: dirty[0] === 'nothing' ? [] : dirty.map((l) => l.slice(3)) } : null
 }
 
 // Records the working tree as a git tree, to tell later edits from the ones before it.

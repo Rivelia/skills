@@ -321,7 +321,7 @@ ${byDir ? directoryCounts(inScope) : inScope.map((f) => `- ${f}`).join('\n')}`
 }
 
 function closingScoutPrompt(reshapeFiles, base) {
-  return scoutPrompt(reshapeFiles, { base, context: `${REPO}\n${input.context.trim()}\nScope: ${base ? `the refactors since ${base}, i.e. \`git diff ${base}\`` : 'these files, whole; there is no base commit'}.`, intent: '' })
+  return scoutPrompt(reshapeFiles, { base, context: `${REPO}\n${input.context.trim()}\nScope: the refactors since ${base}, i.e. \`git diff ${base}\`.`, intent: '' })
 }
 
 function triagePrompt(candidates, findings) {
@@ -562,8 +562,9 @@ phase('Prepare')
 // A file only moved, with no edit, is left out: its new path would read as all new.
 const LIST_CMD = `l=$(${SCOPE === 'codebase' ? `${GIT} ls-files` : `${GIT} diff -M --raw ${BASE}`}) && printf '%s\\n' "$l" | awk -F'\\t' '{ split($1, m, " ") } NF && (m[5] != "R100" || m[1] != ":" m[2]) { print $NF }'`
 const launchFiles = await shLines(LIST_CMD, 'list files', 'Prepare')
-const [launchHead, ...dirty] = (await sh(`git rev-parse HEAD\n${GIT} status --porcelain --untracked-files=all | head -n 20`, 'read tree', 'Prepare'))?.out.split('\n').filter(Boolean) || []
-const launch = launchFiles && !dirty.length && /^[0-9a-f]{40,64}$/.test(launchHead || '') ? { files: launchFiles, head: launchHead } : null
+const [launchHead, ...status] = (await sh(`git rev-parse HEAD\ns=$(${GIT} status --porcelain --untracked-files=all) && printf '%s\\n' "\${s:-nothing}" | head -n 20`, 'read tree', 'Prepare'))?.out.split('\n').filter(Boolean) || []
+const dirty = status.filter((l) => l !== 'nothing')
+const launch = launchFiles && status[0] === 'nothing' && /^[0-9a-f]{40,64}$/.test(launchHead || '') ? { files: launchFiles, head: launchHead } : null
 if (!launch) {
   stopReason = 'prepare-failed'
   stopDetail = dirty.length ? `uncommitted changes, which the stages would discard: ${dirty.join(', ')}` : 'the files in scope or HEAD could not be read'
@@ -994,11 +995,11 @@ if (stopReason !== 'converged') {
   debtReview = debt
   seedsComments = sp.result
   const spFailure = commentFailure(sp)
-  if (spFailure) {
-    simplify = { ran: false, skipped: 'comments-failed', error: `the seeds comment pass failed: ${spFailure}`, result: null }
+  if (!spFailure) preSimplify = sp.result?.head || /^[0-9a-f]{40,64}$/m.exec((await sh('git rev-parse HEAD', 'read HEAD', 'Simplify'))?.out || '')?.[0]
+  if (!preSimplify) {
+    simplify = { ran: false, skipped: spFailure ? 'comments-failed' : 'prepare-failed', error: spFailure ? `the seeds comment pass failed: ${spFailure}` : 'HEAD could not be read before simplify', result: null }
     log(`simplify skipped: ${simplify.error}`)
   } else {
-    preSimplify = /^[0-9a-f]{40,64}$/m.exec((await sh('git rev-parse HEAD', 'read HEAD', 'Simplify'))?.out || '')?.[0] || sp.result?.head || passBase
     phase('Simplify')
     const simplifyArgs = { scope: SCOPE, root: ROOT, pruneExts: input.pruneExts, skipComments: true, seeds: [...(sp.result ? sp.result.seeds : []), ...debt.refactors.map((r) => ({ kind: 'debt', ...r }))] }
     if (BASE) simplifyArgs.base = BASE
@@ -1047,8 +1048,7 @@ if (simplify.ran && !simplify.result.commit?.clean) {
         if (missing.length) closingReview.unassignedFiles = missing
         phase('Review')
         log(`closing review over ${reshapeFiles.length} reshaped file(s): ${dimensions.length} finder(s)`)
-        const reviewArgs = { scope: preSimplify ? 'since' : 'codebase', root: ROOT, dimensions, context: input.context, loopFields: true }
-        if (preSimplify) reviewArgs.base = preSimplify
+        const reviewArgs = { scope: 'since', base: preSimplify, root: ROOT, dimensions, context: input.context, loopFields: true }
         if (CHECKS) reviewArgs.checks = CHECKS
         reviewArgs.implementerModel = MODEL
         const { result: review, error } = await runChild(input.reviewScript, reviewArgs, 'closing review workflow')

@@ -20,7 +20,7 @@ Fetch first. The MR whose source branch the session has checked out runs in plac
 When `detailed_merge_status` is `need_rebase` or `conflict`, first rebase onto the target branch, asking the user about a conflict that needs a judgement call. Then compare the MR's own changes before and after:
 
 ```bash
-own() { git -c core.quotePath=false diff --default-prefix -U0 --binary --no-renames $1 $2 | awk '/^diff --git / { f = substr($0, length($0) / 2 + 9) } !/^(index|@@) / { print f "\t" $0 }'; }
+own() { git -c core.quotePath=false diff --default-prefix -U0 --binary --no-renames $1 $2 | awk '/^diff --git / { f = substr($0, length($0) / 2 + 9) } !/^index / { sub(/^@@[^@]*@@/, "@@"); print f "\t" $0 }'; }
 diff <(own <old base> <old HEAD>) <(own <base> HEAD) | cut -sf1 | cut -c3- | sort -u
 ```
 

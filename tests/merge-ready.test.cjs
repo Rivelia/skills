@@ -261,6 +261,19 @@ test('a check failure the review introduced is not taken for an old one by the s
   assert.ok(labelled(/^fix:simplify/)[0].prompt.includes(`A failure ${loopStart} already has`))
 })
 
+test('a tree whose dirty file the relay leaves out is not taken for clean', async (t) => {
+  const { r, args } = setUp(t)
+  r.write('mine.ts', 'let mine = 1\n')
+  const { result } = await runWorkflow('mergeReady', args, agents(r, [[]]), { direct: false, relayed: (label, output) => (label.startsWith('read tree') ? output.replace(/^\?\? .*\n/m, '') : output) })
+  assert.equal(result.stopReason, 'prepare-failed')
+})
+
+test('simplify does not run when where it starts from cannot be read', async (t) => {
+  const { r, args } = setUp(t)
+  const { result } = await runWorkflow('mergeReady', args, agents(r, [[{ file: 'a.ts', severity: 'low' }]]), { direct: false, relayed: (label, output) => (label.startsWith('read HEAD') ? '' : output) })
+  assert.deepEqual([result.stopReason, result.simplify.skipped, result.failedStages[0]], ['converged', 'prepare-failed', 'HEAD could not be read before simplify'])
+})
+
 test('a line with no newline at its end counts in a redesign', async (t) => {
   const { r, args } = setUp(t, { checkCmd: 'true' })
   const again = [{ file: 'a.ts', severity: 'high' }]
