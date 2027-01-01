@@ -25,8 +25,8 @@ function agents(r, proposals, { edit = true } = {}) {
       const approved = JSON.parse(prompt.slice(prompt.indexOf('(JSON):') + 7))
       for (const f of approved.flatMap((a) => a.files || [a.file])) if (edit) r.write(f, `let simpler = ${++n}\n`)
       return batch.startsWith('seeds')
-        ? { applied: approved.map((a) => ({ index: a.index, description: 'Did it.', files: [a.file], kind: 'reshape', where: '' })), createdFiles: [], failed: [] }
-        : { applied: approved, createdFiles: [], failed: [] }
+        ? { applied: approved.map((a) => ({ index: a.index, description: 'Did it.', files: [a.file], kind: 'reshape', where: '' })), failed: [] }
+        : { applied: approved, failed: [] }
     }
     if (label === 'commit simplify') { r.commit('simplify'); return { discarded: [], problem: '' } }
     throw new Error(`unexpected agent ${label}`)
@@ -135,7 +135,7 @@ test('an edit left by an applier that reported failure is unaccounted for, even 
   const play = agents(r, { a: [[['a/x.ts']], [['a/x.ts']]] })
   const { result } = await runWorkflow('simplify', args, (label, prompt) => {
     const answer = play(label, prompt)
-    return label === 'apply:a@2' ? { applied: [], createdFiles: [], failed: [{ description: 'Simplify.', reason: 'Unsafe.' }] } : answer
+    return label === 'apply:a@2' ? { applied: [], failed: [{ description: 'Simplify.', reason: 'Unsafe.' }] } : answer
   })
   assert.deepEqual([result.stopReason, result.changesApplied, result.unaccountedFiles], ['converged', 1, ['a/x.ts']])
 })
@@ -150,7 +150,7 @@ test('what a commit hook rewrites is unaccounted for, without a check command to
 
 test('a seed whose judge or applier never answers, or answers without it, is reported as failed', async (t) => {
   const limit = Object.assign(new Error('cap'), { name: 'WorkflowAgentCapError' })
-  for (const [stage, act] of [['judge:seeds', () => null], ['judge:seeds', () => { throw limit }], ['apply:seeds', () => null], ['apply:seeds', () => ({ applied: [], createdFiles: [], failed: [] })]]) {
+  for (const [stage, act] of [['judge:seeds', () => null], ['judge:seeds', () => { throw limit }], ['apply:seeds', () => null], ['apply:seeds', () => ({ applied: [], failed: [] })]]) {
     const { r, args } = setUp(t, { seeds: [{ kind: 'constraint', file: 'a/x.ts', symbol: 'x', description: 'x stays odd' }] })
     const play = agents(r, {})
     const { result } = await runWorkflow('simplify', args, (label, prompt) => (label.startsWith(stage) ? act() : play(label, prompt)))
@@ -175,6 +175,30 @@ test('a new file its applier does not list as created is open to the finder whol
   const { labelled } = await runWorkflow('simplify', args, play)
   const { prompt } = labelled(/^find:a@2/)[0]
   assert.ok(prompt.includes('- a/new.ts') && prompt.includes('anywhere in a file git does not track'))
+})
+
+test('a file an applier left without naming it in a change is unaccounted for', async (t) => {
+  for (const landed of [[], [change(['a/x.ts'])]]) {
+    const { r, args } = setUp(t)
+    const play = agents(r, { a: [[['a/x.ts']]] })
+    const { result } = await runWorkflow('simplify', args, (label, prompt) => {
+      if (!label.startsWith('apply')) return play(label, prompt)
+      r.write('a/half.ts', 'let half = 1\n')
+      if (landed.length) r.write('a/x.ts', 'let simpler = 1\n')
+      return { applied: landed, createdFiles: ['a/half.ts'], failed: [{ description: 'Extract.', reason: 'Unsafe.' }] }
+    })
+    assert.deepEqual(result.unaccountedFiles, ['a/half.ts'])
+  }
+})
+
+test('a mode change alone is seen, and checked', async (t) => {
+  const { r, args } = setUp(t, { scope: 'codebase', base: undefined, checkCmd: 'test ! -x a/x.ts' })
+  const play = agents(r, { a: [[['a/x.ts']]] }, { edit: false })
+  const { result } = await runWorkflow('simplify', args, (label, prompt) => {
+    if (label.startsWith('apply')) chmodSync(join(r.root, 'a/x.ts'), 0o755)
+    return label === 'fix:simplify' ? null : play(label, prompt)
+  })
+  assert.deepEqual([result.changesApplied, result.verification], [1, 'fixup-died'])
 })
 
 test('a change the fix-up undid is not reported as applied', async (t) => {
@@ -292,6 +316,18 @@ test('changes that brought the tree back to an earlier state are not reported', 
   assert.deepEqual([result.stopReason, result.iterations, result.changesApplied], ['converged', 3, 1])
 })
 
+test('a run whose edits all cancelled out runs no check', async (t) => {
+  const { r, args } = setUp(t, { checkCmd: 'echo 1 > a/written.ts' })
+  const texts = ['let other = 1\n', r.read('a/x.ts')]
+  const play = agents(r, { a: Array.from({ length: 9 }, () => [['a/x.ts']]) })
+  const { result } = await runWorkflow('simplify', args, (label, prompt) => {
+    const answer = play(label, prompt)
+    if (label.startsWith('apply:a')) r.write('a/x.ts', texts.shift())
+    return answer
+  })
+  assert.deepEqual([result.verification, result.changesApplied, result.commit.committed], ['no-changes', 0, false])
+})
+
 test('a base git does not know fails the launch instead of emptying the scope', async (t) => {
   const { args } = setUp(t, { base: 'a'.repeat(40) })
   const { result } = await runWorkflow('simplify', args, () => { throw new Error('no agent expected') })
@@ -305,7 +341,7 @@ test('a seed applied across batches gets the sweep over what it changed', async 
     if (!label.startsWith('apply:seeds')) return play(label, prompt)
     r.write('a/x.ts', 'let shared = 1\n')
     r.write('b/y.ts', 'let shared = 2\n')
-    return { applied: [{ index: 0, description: 'Shared.', files: ['a/x.ts', 'b/y.ts'], kind: 'reshape', where: '' }], createdFiles: [], failed: [] }
+    return { applied: [{ index: 0, description: 'Shared.', files: ['a/x.ts', 'b/y.ts'], kind: 'reshape', where: '' }], failed: [] }
   })
   assert.equal(result.sweeps, 1)
   assert.ok(labelled(/^find:sweep/)[0].prompt.includes('- a/x.ts\n- b/y.ts'))

@@ -150,7 +150,7 @@ test('debt refactors and flags over the fixes reach simplify as seeds, and the r
     debt: { refactors: [{ file: 'b.ts', symbol: 'v', description: 'Twice.' }], decisions: [] },
     extra: (label, prompt) => {
       if (label.startsWith('judge:seeds')) return { verdicts: [{ index: 0, approved: true, reason: '' }] }
-      if (label.startsWith('apply:seeds')) { r.write('b.ts', 'let once = 1 // why\n'); return { applied: [{ index: 0, description: 'Merged.', files: ['b.ts'], kind: 'reshape', where: '' }], createdFiles: [], failed: [] } }
+      if (label.startsWith('apply:seeds')) { r.write('b.ts', 'let once = 1 // why\n'); return { applied: [{ index: 0, description: 'Merged.', files: ['b.ts'], kind: 'reshape', where: '' }], failed: [] } }
       if (label === 'commit simplify') { r.commit('simplify'); return { discarded: [], problem: '' } }
     },
   }))
@@ -187,10 +187,10 @@ test('the closing review reads every file the seeds changed, whatever their appl
       if (label.startsWith('apply:seeds')) {
         for (const f of ['a.ts', 'b.ts', 'new.ts']) r.write(f, 'let seeded = 1\n')
         const applied = (index, file) => ({ index, description: 'Did it.', files: [file], kind: 'reshape', where: '' })
-        return { applied: [applied(1, 'b.ts'), applied(2, 'c.ts')], createdFiles: ['new.ts'], failed: [{ index: 0, reason: 'Unsafe.' }] }
+        return { applied: [applied(1, 'b.ts'), applied(2, 'c.ts')], failed: [{ index: 0, reason: 'Unsafe.' }] }
       }
       if (/^find:\S/.test(label)) { const first = !proposed; proposed = true; return { findings: first ? [ordinary] : [] } }
-      if (label.startsWith('apply:')) { r.write('a.ts', 'let simpler = 1\n'); return { applied: [ordinary], createdFiles: [], failed: [] } }
+      if (label.startsWith('apply:')) { r.write('a.ts', 'let simpler = 1\n'); return { applied: [ordinary], failed: [] } }
       if (label === 'commit simplify') { r.commit('simplify'); return { discarded: [], problem: '' } }
     },
   }))
@@ -224,6 +224,14 @@ test('a redesign its implementer committed is still gated and undone, and what t
     assert.equal(r.read('b.ts'), 'let v = 1\n')
     assert.ok(!r.git('ls-files').includes('out-'))
   }
+})
+
+test('a file a fix touched gets a finder even when the list of its files came back cut', async (t) => {
+  const { r, args } = setUp(t)
+  const { labelled } = await runWorkflow('mergeReady', args, agents(r, [[{ file: 'a.ts', severity: 'high' }], []], {
+    extra: (label) => { if (label.startsWith('implement')) r.write('extra.ts', 'let extra = 1\n') },
+  }), { direct: false, relayed: (label, output) => (label.startsWith('cleanup after') ? output.replace(/^file extra\.ts\n/m, '') : output) })
+  assert.ok(labelled(/^find: extra\.ts/).length > 0)
 })
 
 test('a file a commit hook adds to a redesign gets a finder', async (t) => {
@@ -277,7 +285,7 @@ test('a stage that failed after the loop converged is listed in failedStages', a
       extra: (label) => {
         if (dead.test(label)) return null
         if (label.startsWith('judge:seeds')) return { verdicts: [{ index: 0, approved: true, reason: '' }] }
-        if (label.startsWith('apply:seeds')) { r.write('b.ts', 'let once = 1\n'); return { applied: [{ index: 0, description: 'Merged.', files: ['b.ts'], kind: 'reshape', where: '' }], createdFiles: [], failed: [] } }
+        if (label.startsWith('apply:seeds')) { r.write('b.ts', 'let once = 1\n'); return { applied: [{ index: 0, description: 'Merged.', files: ['b.ts'], kind: 'reshape', where: '' }], failed: [] } }
         if (label === 'commit simplify') { r.commit('simplify'); return { discarded: [], problem: '' } }
       },
     }))
@@ -294,7 +302,7 @@ test('a closing finding an agent died on is listed in failedStages', async (t) =
     debt: { refactors: [{ file: 'b.ts', symbol: 'v', description: 'Twice.' }], decisions: [] },
     extra: (label) => {
       if (label.startsWith('judge:seeds')) return { verdicts: [{ index: 0, approved: true, reason: '' }] }
-      if (label.startsWith('apply:seeds')) { r.write('b.ts', 'let once = 1\n'); return { applied: [{ index: 0, description: 'Merged.', files: ['b.ts'], kind: 'reshape', where: '' }], createdFiles: [], failed: [] } }
+      if (label.startsWith('apply:seeds')) { r.write('b.ts', 'let once = 1\n'); return { applied: [{ index: 0, description: 'Merged.', files: ['b.ts'], kind: 'reshape', where: '' }], failed: [] } }
       if (label === 'commit simplify') { r.commit('simplify'); return { discarded: [], problem: '' } }
       if (label === 'scout @closing') closing = true
       if (closing && label === 'find: b.ts') return { findings: [{ title: 'T', file: 'b.ts', line: 1, severity: 'high', description: 'D.', evidence: 'E', suggestedFix: 'F' }] }
@@ -324,7 +332,7 @@ test('what simplify failed at without dying is listed in failedStages too', asyn
     extra: (label) => {
       if (/^find:\S/.test(label)) { const first = !proposed; proposed = true; return { findings: first ? [proposal] : [] } }
       if (label.startsWith('judge:')) return { verdicts: [{ index: 0, approved: true, reason: '' }] }
-      if (label.startsWith('apply:')) { r.write('a.ts', 'let simpler = 1\n'); return { applied: [proposal], createdFiles: [], failed: [] } }
+      if (label.startsWith('apply:')) { r.write('a.ts', 'let simpler = 1\n'); return { applied: [proposal], failed: [] } }
       if (label === 'fix:simplify') return null
       if (label === 'commit simplify') { r.commit('simplify'); return { discarded: [], problem: '' } }
     },

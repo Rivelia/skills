@@ -62,9 +62,6 @@ const REPO = `Repository: ${ROOT}. Report paths relative to it; some may hold br
 // A file only moved, with no edit, is left out: its new path would read as all new.
 const LIST_TRACKED_CMD = SCOPE === 'codebase' ? `${GIT} ls-files` : `${GIT} diff -M --raw ${BASE} | awk -F'\\t' '{ split($1, m, " ") } m[5] != "R100" || m[1] != ":" m[2] { print $NF }'`
 const LIST_FILES_CMD = `${BASE ? `git cat-file -e '${BASE}^{commit}' && ` : ''}{ ${LIST_TRACKED_CMD} | while IFS= read -r f; do [ -f "$f" ] && echo "$f"; done || :; }`
-const HASH_CMD = SCOPE === 'codebase'
-  ? '{ git ls-files -z; git ls-files -o --exclude-standard -z; } | sort -zu | xargs -0 -r sha256sum -- | sha256sum'
-  : `{ git diff ${BASE}...HEAD; git diff HEAD; git status --porcelain -z; git ls-files -o --exclude-standard -z | sort -z | xargs -0 -r sha256sum --; } | sha256sum`
 
 const AGENT_LIMIT_ERRORS = ['WorkflowAgentCapError', 'WorkflowBudgetExceededError']
 
@@ -261,17 +258,12 @@ async function commitTree(prompt, label, since) {
   return { commit: { committed, commitSha: committed ? after.head : null, files, discarded: r?.discarded || [], reason, clean }, head: after.head }
 }
 
-async function runHash(label) {
-  const r = await sh(HASH_CMD, label, 'Prepare')
-  return /^([0-9a-f]{64})\b/m.exec(r?.out || '')?.[1] ?? null
-}
-
 phase('Prepare')
-const [listedFiles, launchTree, launchHash] = await Promise.all([
+const [listedFiles, launchTree] = await Promise.all([
   shLines(LIST_FILES_CMD, 'list files', 'Prepare'),
   readTree('read tree', 'Prepare'),
-  runHash('hash:tree'),
 ])
+const launchHash = launchTree && !launchTree.dirty.length ? await snapshot('hash:tree', 'Prepare') : null
 if (!listedFiles || !launchTree || launchTree.dirty.length || !launchHash) {
   const error = launchTree?.dirty.length ? `uncommitted changes, which the run would commit as its own: ${launchTree.dirty.slice(0, 20).join(', ')}` : 'the files in scope, the tree or its hash could not be read'
   log(`simplify skipped: ${error}`)
@@ -346,12 +338,11 @@ const APPLY_SCHEMA = {
         properties: {
           group: { type: 'string', enum: GROUPS },
           description: { type: 'string', description: 'One sentence: what changed.' },
-          files: { type: 'array', items: { type: 'string' } },
+          files: { type: 'array', items: { type: 'string' }, description: 'Every file it changed or created.' },
         },
         required: ['group', 'description', 'files'],
       },
     },
-    createdFiles: { type: 'array', items: { type: 'string' } },
     failed: {
       type: 'array',
       items: {
@@ -364,7 +355,7 @@ const APPLY_SCHEMA = {
       },
     },
   },
-  required: ['applied', 'createdFiles', 'failed'],
+  required: ['applied', 'failed'],
 }
 
 const FAILURE_LIST_SCHEMA = {
@@ -405,14 +396,13 @@ const SEED_APPLY_SCHEMA = {
         properties: {
           index: { type: 'integer', description: 'The seed\'s `index` field.' },
           description: { type: 'string', description: 'One sentence: what changed.' },
-          files: { type: 'array', items: { type: 'string' } },
+          files: { type: 'array', items: { type: 'string' }, description: 'Every file it changed or created.' },
           kind: { type: 'string', enum: ['reshape', 'type', 'lint', 'test', 'runtime-check'], description: 'For a constraint, what enforces it; else reshape.' },
           where: { type: 'string', description: 'For a constraint: the symbol, rule or test that enforces it. Else empty.' },
         },
         required: ['index', 'description', 'files', 'kind', 'where'],
       },
     },
-    createdFiles: { type: 'array', items: { type: 'string' } },
     failed: {
       type: 'array',
       items: {
@@ -422,7 +412,7 @@ const SEED_APPLY_SCHEMA = {
       },
     },
   },
-  required: ['applied', 'createdFiles', 'failed'],
+  required: ['applied', 'failed'],
 }
 
 const COMMIT_SCHEMA = {
@@ -467,7 +457,7 @@ if (!input.skipComments) {
   seeds = result.seeds ?? []
   if (result.head) startHead = result.head
   if (result.commit?.committed) {
-    const hash = await runHash('hash:tree@comments')
+    const hash = await snapshot('hash:tree@comments', 'Prepare')
     if (hash) startHash = hash
     else log('the tree could not be hashed after the opening comment pass; the first round may read it as moved')
   }
@@ -484,7 +474,6 @@ let outstandingFailures = []
 let treeEdited = false
 let roundApplierDispatched = false
 let lastTreeHash = startHash
-const filesCreatedDuringRun = []
 const unreportedEdits = new Set()
 let proposedTotal = 0
 let approvedTotal = 0
@@ -709,12 +698,6 @@ if (seeds.length) {
           const seed = approved.find(x => x.index === f.index)
           if (seed) seedFailed.push({ ...seed, reason: f.reason })
         }
-        const created = (r.createdFiles ?? []).filter(f => !known.has(f))
-        for (const f of created.filter(f => !EXCLUDE_RE.test(f))) {
-          known.add(f)
-          assignNewFile(f)
-        }
-        filesCreatedDuringRun.push(...created)
       })
     },
   )
@@ -725,7 +708,12 @@ if (seeds.length) {
   if (seedDispatched) {
     seedFiles = await shLines(`${GIT} diff --name-only --no-renames ${startHead}\n${GIT} ls-files -o --exclude-standard`, 'list seed changes', 'Seeds')
     if (seedFiles) dropUndone(seedFiles)
-    const hash = await runHash('hash:tree@seeds')
+    for (const f of seedFiles ?? []) {
+      if (known.has(f) || EXCLUDE_RE.test(f)) continue
+      known.add(f)
+      assignNewFile(f)
+    }
+    const hash = await snapshot('hash:tree@seeds', 'Prepare')
     if (hash) {
       globalSeen.set(hash, 0)
       lastTreeHash = hash
@@ -892,12 +880,6 @@ while (true) {
     if ((report.failed ?? []).length) {
       log(`batch ${batch.name}: ${report.failed.length} approved finding(s) could not be applied`)
     }
-    const created = (report.createdFiles ?? []).filter(f => !known.has(f))
-    for (const f of created.filter(f => !EXCLUDE_RE.test(f))) {
-      known.add(f)
-      newFiles.push(f)
-    }
-    filesCreatedDuringRun.push(...created)
     for (const change of applied) {
       for (const f of change.files ?? []) {
         if (!known.has(f)) {
@@ -915,7 +897,7 @@ while (true) {
   for (const b of revived) if (b.status === 'settled') b.status = 'active'
   for (const f of newFiles) assignNewFile(f)
 
-  const treeHash = roundDispatched || !lastTreeHash ? await runHash(`hash:tree@${iterations}`) : lastTreeHash
+  const treeHash = roundDispatched || !lastTreeHash ? await snapshot(`hash:tree@${iterations}`, 'Prepare') : lastTreeHash
   if (!treeHash) {
     stopReason = 'hash-unavailable'
     log(`round ${iterations}: the tree could not be hashed, so convergence cannot be confirmed; stopping and reporting the work done so far`)
@@ -940,11 +922,11 @@ while (true) {
 }
 
 const openingFiles = openingComments?.commit?.committed ? openingComments.commit.files : []
-const treeMoved = globalSeen.size > 1 || openingFiles.length > 0 || (treeEdited && stopReason === 'hash-unavailable')
+const roundsMoved = lastTreeHash !== startHash
+const treeMoved = roundsMoved || openingFiles.length > 0 || (treeEdited && stopReason === 'hash-unavailable')
 
 let simplifyVerification = input.checkCmd ? 'no-changes' : 'not-configured'
 let preexistingFailures = []
-const settledTree = treeMoved ? await snapshot('snapshot the rounds', 'Verify') : null
 if (input.checkCmd && treeMoved) {
   phase('Verify')
   simplifyVerification = 'ran'
@@ -976,12 +958,12 @@ const commitSummary = [
 const { commit, head: committedHead } = await commitTree(commitPrompt(commitSummary), 'commit simplify', startHead)
 let head = committedHead
 log(commit.committed ? `simplify committed as ${commit.commitSha} (${commit.files.length} file(s))` : `simplify committed nothing: ${commit.reason}`)
-const lateEdits = await changedAfter(settledTree, commit, 'list late edits')
+const lateEdits = await changedAfter(lastTreeHash, commit, 'list late edits')
 if (commit.clean) {
   dropUndone(commit.files)
   allChanges.splice(0, Infinity, ...allChanges.filter(c => c.files?.some(f => commit.files.includes(f))))
 }
-const accountedFiles = new Set([...[...allChanges, ...seedChanges].flatMap(c => c.files ?? []), ...filesCreatedDuringRun])
+const accountedFiles = new Set([...allChanges, ...seedChanges].flatMap(c => c.files ?? []))
 const unaccountedFiles = commit.files.filter(f => unreportedEdits.has(f) || lateEdits.includes(f) || !accountedFiles.has(f))
 
 const sourceTouched = commit.files.filter(f => !EXCLUDE_RE.test(f))
@@ -1009,7 +991,7 @@ if (input.skipComments) {
   }
 }
 
-const edited = allChanges.length > 0 || seedChanges.length > 0 || globalSeen.size > 1
+const edited = allChanges.length > 0 || seedChanges.length > 0 || roundsMoved
 const editedSinceStart = edited || openingFiles.length > 0
 const editPossible = stopReason === 'hash-unavailable'
 const unverified = ['fixup-died', 'unverified'].includes(simplifyVerification)
@@ -1026,7 +1008,7 @@ if (stopReason === 'all-batches-abandoned-after-progress') {
   say('The loop stopped because every remaining batch\'s agents kept dying or were skipped, so convergence was never confirmed.')
   const anyRead = batches.some(b => b.progress !== 'unread')
   if (!anyRead) say('No round analysed the scope; only the seed appliers ran.')
-  if (globalSeen.size > 1) say('The tree was left edited.')
+  if (roundsMoved) say('The tree was left edited.')
   else if (anyRead) say('Earlier rounds analysed part of the scope without recording any change.')
 }
 function unsettled(phaseName, reason, changed) {

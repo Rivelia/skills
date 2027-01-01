@@ -806,7 +806,7 @@ if (launch) {
 }
 
 for (let round = 1; launch && !stopReason && round <= MAX_ROUNDS; round++) {
-  const fullScope = [...new Set([...launch.files, ...allFixes.flatMap((f) => f.files || []), ...commentTouched])].sort()
+  const fullScope = [...new Set([...launch.files, ...(allFixes.length || commentTouched.size ? await filesTheLoopChanged() : [])])].sort()
   const active = fullScope.filter((f) => (cleanStreak.get(f) || 0) < QUIET_ROUNDS)
   const confirmation = confirmNext || (fullScope.length > 0 && active.length === 0)
   confirmNext = false
