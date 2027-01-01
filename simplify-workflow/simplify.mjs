@@ -43,11 +43,8 @@ if (input.seeds !== undefined && (!input.skipComments || !Array.isArray(input.se
   || input.seeds.some((x) => !x || !['must-kill', 'constraint', 'debt'].includes(x.kind) || typeof x.file !== 'string' || typeof x.description !== 'string'))) {
   throw new Error('seeds: [{kind: "must-kill" | "constraint" | "debt", file, symbol, description}] from a flags-mode comment pass or a debt review, only with skipComments')
 }
-if (input.excludePattern !== undefined && (typeof input.excludePattern !== 'string' || !input.excludePattern.trim() || input.excludePattern.includes("'"))) {
-  throw new Error('excludePattern: a non-empty extended regex with no single quote (it is embedded in single quotes in a shell command) when given; omit it to keep the default')
-}
-if (input.excludePattern && /\[[^\]]*\[[:=.]|\[:[^\]]*:\]/.test(input.excludePattern)) {
-  throw new Error('excludePattern: no POSIX bracket expression such as [:alnum:] (grep -E refuses one outside a bracket, and the file list would come out empty); spell the class out, e.g. [A-Za-z0-9]')
+if (input.excludePattern !== undefined && (typeof input.excludePattern !== 'string' || !input.excludePattern.trim())) {
+  throw new Error('excludePattern: a non-empty JavaScript regex when given; omit it to keep the default')
 }
 
 if (input.applyModel !== undefined && (typeof input.applyModel !== 'string' || !input.applyModel.trim())) {
@@ -58,15 +55,13 @@ const DEFAULT_EXCLUDE = '(^|/)(node_modules|vendor|third_party|dist|build|target
 const SCOPE = input.scope
 const ROOT = input.root
 const BASE = input.base || null
-const EXCLUDE = input.excludePattern ? input.excludePattern.trim() : DEFAULT_EXCLUDE
-const EXCLUDE_FLAGS = input.excludePattern ? '' : 'i'
-const EXCLUDE_RE = new RegExp(EXCLUDE, EXCLUDE_FLAGS)
+const EXCLUDE_RE = input.excludePattern ? new RegExp(input.excludePattern.trim()) : new RegExp(DEFAULT_EXCLUDE, 'i')
 const PRUNE_EXTS = input.pruneExts.map((e) => (e.startsWith('.') ? e : `.${e}`))
 const GIT = 'git -c core.quotePath=false'
 const REPO = `Repository: ${ROOT}. Report paths relative to it; some may hold brackets, so pass \`--literal-pathspecs\` to git.`
 // A file only moved, with no edit, is left out: its new path would read as all new.
-const LIST_TRACKED_CMD = SCOPE === 'codebase' ? `${GIT} ls-files` : `${GIT} diff -M --name-status ${BASE} | awk -F'\\t' '$1 != "R100" { print $NF }'`
-const LIST_FILES_CMD = `${BASE ? `git cat-file -e '${BASE}^{commit}' && ` : ''}{ ${LIST_TRACKED_CMD} | grep -v${EXCLUDE_FLAGS}E '${EXCLUDE}' | while IFS= read -r f; do [ -f "$f" ] && echo "$f"; done || :; }`
+const LIST_TRACKED_CMD = SCOPE === 'codebase' ? `${GIT} ls-files` : `${GIT} diff -M --raw ${BASE} | awk -F'\\t' '{ split($1, m, " ") } m[5] != "R100" || m[1] != ":" m[2] { print $NF }'`
+const LIST_FILES_CMD = `${BASE ? `git cat-file -e '${BASE}^{commit}' && ` : ''}{ ${LIST_TRACKED_CMD} | while IFS= read -r f; do [ -f "$f" ] && echo "$f"; done || :; }`
 const HASH_CMD = SCOPE === 'codebase'
   ? '{ git ls-files -z; git ls-files -o --exclude-standard -z; } | sort -zu | xargs -0 -r sha256sum -- | sha256sum'
   : `{ git diff ${BASE}...HEAD; git diff HEAD; git status --porcelain -z; git ls-files -o --exclude-standard -z | sort -z | xargs -0 -r sha256sum --; } | sha256sum`
@@ -272,16 +267,17 @@ async function runHash(label) {
 }
 
 phase('Prepare')
-const [scopeFiles, launchTree, launchHash] = await Promise.all([
+const [listedFiles, launchTree, launchHash] = await Promise.all([
   shLines(LIST_FILES_CMD, 'list files', 'Prepare'),
   readTree('read tree', 'Prepare'),
   runHash('hash:tree'),
 ])
-if (!scopeFiles || !launchTree || launchTree.dirty.length || !launchHash) {
+if (!listedFiles || !launchTree || launchTree.dirty.length || !launchHash) {
   const error = launchTree?.dirty.length ? `uncommitted changes, which the run would commit as its own: ${launchTree.dirty.slice(0, 20).join(', ')}` : 'the files in scope, the tree or its hash could not be read'
   log(`simplify skipped: ${error}`)
   return { skipped: 'prepare-failed', error }
 }
+const scopeFiles = listedFiles.filter((f) => !EXCLUDE_RE.test(f))
 if (scopeFiles.length === 0) {
   log('simplify skipped: no source file in scope after the exclusions')
   return { skipped: 'nothing-to-simplify', error: null }
@@ -534,14 +530,9 @@ const unanalyzedFiles = []
 
 const abandonedAfterProgress = []
 
-const wholeFile = new Set()
-
-function batchScope(files) {
+function batchScope() {
   if (input.scope === 'codebase') return ''
-  const fresh = files.filter(f => wholeFile.has(f))
-  const changed = `Propose changes only to the code \`git diff ${input.base} -- <file>\` touches`
-  if (!fresh.length) return `${changed}.`
-  return fresh.length === files.length ? '' : `${changed}, and anywhere in these new files: ${fresh.join(', ')}.`
+  return `Propose changes only to the code \`git diff ${input.base} -- <file>\` touches, and anywhere in a file git does not track.`
 }
 
 function finderPrompt(batch, isSweep) {
@@ -559,7 +550,7 @@ Fresh agents re-read these files until one finds nothing, so an empty list is th
 
 ${SHARED_TREE_LINE}
 
-${[batchScope(batch.files), note].filter(Boolean).join(' ')}
+${[batchScope(), note].filter(Boolean).join(' ')}
 Files:
 ${fileListBlock(batch.files)}`
 }
@@ -721,7 +712,6 @@ if (seeds.length) {
         const created = (r.createdFiles ?? []).filter(f => !known.has(f))
         for (const f of created.filter(f => !EXCLUDE_RE.test(f))) {
           known.add(f)
-          wholeFile.add(f)
           assignNewFile(f)
         }
         filesCreatedDuringRun.push(...created)
@@ -905,7 +895,6 @@ while (true) {
     const created = (report.createdFiles ?? []).filter(f => !known.has(f))
     for (const f of created.filter(f => !EXCLUDE_RE.test(f))) {
       known.add(f)
-      wholeFile.add(f)
       newFiles.push(f)
     }
     filesCreatedDuringRun.push(...created)

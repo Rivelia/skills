@@ -32,7 +32,7 @@ One Workflow, [merge-ready.mjs](merge-ready.mjs), does all of it and commits eve
    - `checks`: the typecheck, lint and per-file test commands an agent runs on what it touched, never a watch mode. Confirm each exists.
    - `checkCmd`: one non-interactive command for the whole project, preferably typecheck `&&` tests. Confirm it exists; do not run it, the workflow does when it needs to.
    - `pruneExts`: the repo's source extensions that carry comments, e.g. `[".ts", ".svelte"]`, whatever the diff holds.
-   - `excludePattern`, only when the default lets build output, generated or vendored code of this repo through: an extended regex, with no single quote or POSIX class, that replaces `DEFAULT_EXCLUDE` in `simplify.mjs`, so start from it.
+   - `excludePattern`, only when the default lets build output, generated or vendored code of this repo through: a JavaScript regex that replaces `DEFAULT_EXCLUDE` in `simplify.mjs`, so start from it.
 
    `context` and `pruneExts` are required; omit anything else you cannot find or trust.
 

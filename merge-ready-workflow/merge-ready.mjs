@@ -57,12 +57,6 @@ if (input.scope === 'codebase'
   : typeof input.loopStart !== 'string' || !/^[0-9a-f]{7,64}$/.test(input.loopStart)) {
   throw new Error('args.loopStart: the hex commit the loop starts from (HEAD at launch, or the start of a dead earlier run) is required for a scope with a base; omit it for codebase')
 }
-if (input.excludePattern && input.excludePattern.includes("'")) {
-  throw new Error('args.excludePattern: the pattern is embedded in single quotes in a shell command and may not contain one')
-}
-if (input.excludePattern && /\[[^\]]*\[[:=.]|\[:[^\]]*:\]/.test(input.excludePattern)) {
-  throw new Error('args.excludePattern: grep -E and the JavaScript RegExp the comment passes use read a POSIX bracket expression such as [:alnum:] differently; spell the class out, e.g. [A-Za-z0-9]')
-}
 
 const ROOT = input.root
 const REPO = `Repository: ${ROOT}. Its paths may hold brackets, so pass \`--literal-pathspecs\` to git.`
@@ -566,7 +560,7 @@ log(`scope ${SCOPE}${BASE ? ` against ${BASE.slice(0, 8)}` : ''}, a comment pass
 
 phase('Prepare')
 // A file only moved, with no edit, is left out: its new path would read as all new.
-const launchFiles = await shLines(SCOPE === 'codebase' ? `${GIT} ls-files` : `git cat-file -e '${BASE}^{commit}' && ${GIT} diff -M --name-status ${BASE} | awk -F'\\t' '$1 != "R100" { print $NF }'`, 'list files', 'Prepare')
+const launchFiles = await shLines(SCOPE === 'codebase' ? `${GIT} ls-files` : `git cat-file -e '${BASE}^{commit}' && ${GIT} diff -M --raw ${BASE} | awk -F'\\t' '{ split($1, m, " ") } m[5] != "R100" || m[1] != ":" m[2] { print $NF }'`, 'list files', 'Prepare')
 const [launchHead, ...dirty] = (await sh(`git rev-parse HEAD\n${GIT} status --porcelain --untracked-files=all | head -n 20`, 'read tree', 'Prepare'))?.out.split('\n').filter(Boolean) || []
 const launch = launchFiles && !dirty.length && /^[0-9a-f]{40,64}$/.test(launchHead || '') ? { files: launchFiles, head: launchHead } : null
 if (!launch) {
@@ -707,8 +701,8 @@ function parseRedesignDiff(lines) {
   for (const l of lines) {
     const m = /^(\d+|-)\t(\d+|-)\t(.+)$/.exec(l)
     const u = /^new (\d+) (.+)$/.exec(l)
-    if (m) changes.push({ path: m[3], tracked: true, binary: m[1] === '-', added: +m[1] || 0, deleted: +m[2] || 0 })
-    else if (u) changes.push({ path: u[2], tracked: false, binary: false, added: +u[1], deleted: 0 })
+    if (m) changes.push({ path: m[3], binary: m[1] === '-', added: +m[1] || 0, deleted: +m[2] || 0 })
+    else if (u) changes.push({ path: u[2], binary: false, added: +u[1], deleted: 0 })
     else return null
   }
   return changes

@@ -11,4 +11,4 @@ Otherwise, in this order, reading `WORKFLOW-REPORT.md` in the `no-comments` skil
 5. `comments.closing`: its `mustKills.reported` are left for the user.
 6. Every entry of `reportLines`, in order, prominently when marked so. They are the run's caveats: drop, soften and add none, and claim nothing they contradict.
 
-When `unresolvedCheckFailures` is non-empty, repair what you can in the files the workflow touched, commit it, then list what remains prominently: the workflow's own fix-up already failed on these. An entry without a `file` has no known location.
+List `unresolvedCheckFailures` prominently: the workflow's own fix-up already failed on these. An entry without a `file` has no known location.

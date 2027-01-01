@@ -169,6 +169,14 @@ test('a file outside the scope that an applier changed is read by a finder too',
   assert.ok(labelled(/^find:/).some((c) => c.prompt.includes('- lib/caller.ts')))
 })
 
+test('a new file its applier does not list as created is open to the finder whole', async (t) => {
+  const { r, args } = setUp(t)
+  const play = agents(r, { a: [[['a/x.ts', 'a/new.ts']]] })
+  const { labelled } = await runWorkflow('simplify', args, play)
+  const { prompt } = labelled(/^find:a@2/)[0]
+  assert.ok(prompt.includes('- a/new.ts') && prompt.includes('anywhere in a file git does not track'))
+})
+
 test('a change the fix-up undid is not reported as applied', async (t) => {
   const { r, args } = setUp(t, { checkCmd: 'grep -q "let x = 1" a/x.ts' })
   const before = r.read('a/x.ts')
@@ -232,6 +240,20 @@ test('a file only moved is left out, one moved and edited is not', async (t) => 
   r.commit('move')
   const { labelled } = await runWorkflow('simplify', args, agents(r, {}))
   assert.deepEqual(labelled(/^find:/).map((c) => c.prompt.match(/^- \S+$/gm)), [['- new/edited.ts']])
+})
+
+test('a file moved with another mode stays in scope, and a pattern only JavaScript reads filters it', async (t) => {
+  const { r, args } = setUp(t)
+  r.write('old/run.ts', 'let run = 1\n')
+  args.base = r.commit('before')
+  r.git('mv', 'old', 'new')
+  chmodSync(join(r.root, 'new/run.ts'), 0o755)
+  r.commit('move')
+  const scoped = await runWorkflow('simplify', args, agents(r, {}))
+  assert.deepEqual(scoped.labelled(/^find:/).map((c) => c.prompt.match(/^- \S+$/gm)), [['- new/run.ts']])
+  const filtered = await runWorkflow('simplify', { ...args, excludePattern: "^new/(?=run)|it's" }, agents(r, {}))
+  assert.equal(filtered.result.skipped, 'nothing-to-simplify')
+  await assert.rejects(runWorkflow('simplify', { ...args, excludePattern: '(' }, agents(r, {})), /regular expression/)
 })
 
 test('uncommitted changes stop the launch untouched', async (t) => {
