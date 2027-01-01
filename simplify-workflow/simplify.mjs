@@ -60,7 +60,7 @@ const PRUNE_EXTS = input.pruneExts.map((e) => (e.startsWith('.') ? e : `.${e}`))
 const GIT = 'git -c core.quotePath=false'
 const REPO = `Repository: ${ROOT}. Report paths relative to it; some may hold brackets, so pass \`--literal-pathspecs\` to git.`
 // A file only moved, with no edit, is left out: its new path would read as all new.
-const LIST_CMD = `l=$(${SCOPE === 'codebase' ? `${GIT} ls-files` : `${GIT} diff -M --raw ${BASE}`}) && printf '%s\\n' "$l" | awk -F'\\t' '{ split($1, m, " ") } NF && (m[5] != "R100" || m[1] != ":" m[2]) { print $NF }'`
+const LIST_CMD = `l=$(${SCOPE === 'codebase' ? `${GIT} ls-files` : `${GIT} diff -M --raw ${BASE}`}) && printf '%s\\n' "$l" | awk -F'\\t' '{ split($1, m, " ") } NF && (m[3] != m[4] || m[1] != ":" m[2]) { print $NF }'`
 const LIST_FILES_CMD = `${LIST_CMD} | while IFS= read -r f; do [ ! -f "$f" ] || echo "$f"; done`
 
 const AGENT_LIMIT_ERRORS = ['WorkflowAgentCapError', 'WorkflowBudgetExceededError']

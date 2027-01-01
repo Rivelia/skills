@@ -560,7 +560,7 @@ log(`scope ${SCOPE}${BASE ? ` against ${BASE.slice(0, 8)}` : ''}, a comment pass
 
 phase('Prepare')
 // A file only moved, with no edit, is left out: its new path would read as all new.
-const LIST_CMD = `l=$(${SCOPE === 'codebase' ? `${GIT} ls-files` : `${GIT} diff -M --raw ${BASE}`}) && printf '%s\\n' "$l" | awk -F'\\t' '{ split($1, m, " ") } NF && (m[5] != "R100" || m[1] != ":" m[2]) { print $NF }'`
+const LIST_CMD = `l=$(${SCOPE === 'codebase' ? `${GIT} ls-files` : `${GIT} diff -M --raw ${BASE}`}) && printf '%s\\n' "$l" | awk -F'\\t' '{ split($1, m, " ") } NF && (m[3] != m[4] || m[1] != ":" m[2]) { print $NF }'`
 const launchFiles = await shLines(LIST_CMD, 'list files', 'Prepare')
 const [launchHead, ...status] = (await sh(`git rev-parse HEAD\ns=$(${GIT} status --porcelain --untracked-files=all) && printf '%s\\n' "\${s:-nothing}" | head -n 20`, 'read tree', 'Prepare'))?.out.split('\n').filter(Boolean) || []
 const dirty = status.filter((l) => l !== 'nothing')
