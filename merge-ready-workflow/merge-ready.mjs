@@ -777,7 +777,8 @@ async function autoRedesign(round, proposal) {
   await run(redesignCommitPrompt(proposal), { label: `commit redesign @${round}`, phase: 'Design', ...COMMIT_OPTS })
   const sha = (await sh('git rev-parse HEAD', `HEAD after redesign @${round}`, 'Design'))?.out.trim()
   if (!sha || sha === start || !(await isClean(`tree after redesign @${round}`))) return { applied: false, why: 'its commit agent did not commit it cleanly', dirty: paths }
-  return { applied: true, commitSha: sha, files: paths, netLines: netLines(changes) }
+  const committed = await shLines(`${GIT} diff --name-only --no-renames ${start} HEAD`, `redesigned files @${round}`, 'Design')
+  return { applied: true, commitSha: sha, files: committed || paths, netLines: netLines(changes) }
 }
 
 function trimmedReview(review) {

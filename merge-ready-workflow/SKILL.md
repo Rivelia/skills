@@ -27,7 +27,7 @@ One Workflow, [merge-ready.mjs](merge-ready.mjs), does all of it and commits eve
 3. **Locate the four scripts**: `merge-ready.mjs` beside this file, the others in the sibling folders `adversarial-review-workflow`, `simplify-workflow` and `no-comments`. Resolve them with `readlink -f`. If one is missing, name the skill to install and stop.
 
 4. **Describe the project.**
-   - `context`, read by every agent: the stack, where the agent docs, ADRs and domain docs live, and the commit-message convention. Never a guess about the diff's risks: every finder would read it and bring it back as a finding.
+   - `context`: the stack, where the agent docs, ADRs and domain docs live, and the commit-message convention. Never a guess about the diff's risks: every finder would read it and bring it back as a finding.
    - `intent`: what the user told you the diff deliberately does, verbatim. The agents read the author's commit messages themselves.
    - `checks`: the typecheck, lint and per-file test commands an agent runs on what it touched, never a watch mode. Confirm each exists.
    - `checkCmd`: one non-interactive command for the whole project, preferably typecheck `&&` tests. Confirm it exists; do not run it, the workflow does when it needs to.

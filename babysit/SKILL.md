@@ -27,6 +27,7 @@ Load the `merge-ready-workflow` skill once, for scope `branch`, then launch one 
 
 - `stopReason` is not `converged`, or `possiblyDirty` or `failedStages` is non-empty;
 - a `not_fixed` or `reverted` finding needs a design choice;
+- a medium or higher `agent_failed` finding was fixed by no later round;
 - a `MUST KILL` refactor is left for the user, or an encoding is unenforced;
 - the debt review lists a decision.
 
@@ -53,9 +54,12 @@ glab mr approve <iid> --sha <pushed sha>
 ```
 
 ```bash
-glab api --method PUT projects/:id/merge_requests/<iid>/merge -F auto_merge=true -F squash=true -F should_remove_source_branch=true -f sha=<pushed sha> -f squash_commit_message="<MR title>
+glab api --method PUT projects/:id/merge_requests/<iid>/merge -F auto_merge=true -F squash=true -F should_remove_source_branch=true -f sha=<pushed sha> -f squash_commit_message="$(cat <<'EOF'
+<MR title>
 
-Changelog: <value>"
+Changelog: <value>
+EOF
+)"
 ```
 
 Take the `Changelog:` value from the project's commit doc (AGENTS.md names it), else from the title's type: `feat` → `added`, `fix` → `fixed`, `refactor` → `changed`, `perf` → `performance`, anything else → `other`.
@@ -74,7 +78,7 @@ for i in $(seq 1 120); do s=$(glab mr view <iid> -F json | jq -r 'if .state == "
 - **`timeout`**: restart the watch while a pipeline runs or the merge is queued. Otherwise hold the MR on what blocks it: an approval, an open thread, a manual job.
 - **`closed`**: someone closed it; say so and drop it.
 
-Once merged, check that the message of `squash_commit_sha` ends with the trailer and that `git ls-remote origin <source_branch>` prints nothing. Then remove the worktree and local branch you created for it.
+Once merged, check that the message of `squash_commit_sha` ends with the trailer and that `git ls-remote origin refs/heads/<source_branch>` prints nothing. Then remove the worktree and local branch you created for it.
 
 ## 7. Report
 

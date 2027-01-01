@@ -479,7 +479,8 @@ if (!input.skipComments) {
 
 const allChanges = []
 const allRejected = []
-const globalSeen = new Set([startHash])
+// Maps each state of the tree to how many changes led to it.
+const globalSeen = new Map([[startHash, 0]])
 let iterations = 0
 let sweeps = 0
 let stopReason = 'converged'
@@ -736,7 +737,7 @@ if (seeds.length) {
     if (seedFiles) dropUndone(seedFiles)
     const hash = await runHash('hash:tree@seeds')
     if (hash) {
-      globalSeen.add(hash)
+      globalSeen.set(hash, 0)
       lastTreeHash = hash
     } else {
       lastTreeHash = null
@@ -855,6 +856,7 @@ while (true) {
 
   const newFiles = []
   const revived = new Set()
+  const roundFiles = new Set()
   let roundApplied = 0
   const changesBefore = allChanges.length
   for (let i = 0; i < targets.length; i++) {
@@ -914,7 +916,7 @@ while (true) {
           known.add(f)
           newFiles.push(f)
         }
-        changedSinceSweep.add(f)
+        roundFiles.add(f)
         const owner = batches.find(b => b !== batch && b.status !== 'abandoned' && b.files.includes(f))
         if (owner) revived.add(owner)
       }
@@ -930,17 +932,18 @@ while (true) {
     log(`round ${iterations}: the tree could not be hashed, so convergence cannot be confirmed; stopping and reporting the work done so far`)
     break
   }
-  if (treeHash === lastTreeHash) allChanges.length = changesBefore
-  else {
+  if (treeHash !== lastTreeHash) {
     const reported = new Set(allChanges.slice(changesBefore).flatMap(c => c.files ?? []))
     for (const f of results.flatMap(r => r?.files ?? [])) if (!reported.has(f)) unreportedEdits.add(f)
   }
   lastTreeHash = treeHash
   if (globalSeen.has(treeHash)) {
     log(`round ${iterations}: no new tree state`)
+    allChanges.length = globalSeen.get(treeHash)
     for (const b of batches) if (b.status === 'active') b.status = 'settled'
   } else {
-    globalSeen.add(treeHash)
+    globalSeen.set(treeHash, allChanges.length)
+    for (const f of roundFiles) changedSinceSweep.add(f)
     log(`round ${iterations}: tree changed (${roundApplied} changes applied)`)
     const unreported = targets.filter((b, i) => results[i]?.status === 'applied' && !results[i].report?.applied?.length).flatMap(b => b.files)
     for (const b of batches) if (b.status === 'settled' && b.files.some(f => unreported.includes(f))) b.status = 'active'

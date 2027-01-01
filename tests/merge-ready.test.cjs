@@ -1,5 +1,7 @@
 const { test } = require('node:test')
 const assert = require('node:assert/strict')
+const { chmodSync } = require('node:fs')
+const { join } = require('node:path')
 const { SCRIPTS, repo, runWorkflow } = require('./harness.cjs')
 
 const FILES = ['a.ts', 'b.ts', 'c.ts']
@@ -222,6 +224,24 @@ test('a redesign its implementer committed is still gated and undone, and what t
     assert.equal(r.read('b.ts'), 'let v = 1\n')
     assert.ok(!r.git('ls-files').includes('out-'))
   }
+})
+
+test('a file a commit hook adds to a redesign gets a finder', async (t) => {
+  const { r, args } = setUp(t, { checkCmd: 'true' })
+  r.write('.git/hooks/pre-commit', '#!/bin/sh\n! grep -q redesigned a.ts || { echo "let side = 1" > side.ts; git add side.ts; }\n')
+  chmodSync(join(r.root, '.git/hooks/pre-commit'), 0o755)
+  const again = [{ file: 'a.ts', severity: 'high' }]
+  const { result, labelled } = await runWorkflow('mergeReady', args, agents(r, [again, again, again], {
+    design: { verdict: 'redesign', reason: 'Shared.', design: 'Better.', replaces: [], revalidate: '', cons: [], files: ['a.ts'] },
+    fixText: (n) => `let v = ${n}\nlet w = 1\nlet x = 1\n`,
+    extra: (label) => {
+      if (label.startsWith('redesign skeptic')) return { cons: [] }
+      if (label.startsWith('redesign a.ts')) { r.write('a.ts', 'redesigned\n'); return { done: true, reason: '' } }
+      if (label.startsWith('commit redesign')) { r.commit('redesign'); return {} }
+    },
+  }))
+  assert.deepEqual(result.designReviews[0].auto.files, ['a.ts', 'side.ts'])
+  assert.ok(labelled(/^find: side\.ts/).length > 0)
 })
 
 test('a comment scan relayed without one of its rows sends every candidate to Comment Sicko', async (t) => {

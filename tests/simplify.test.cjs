@@ -251,6 +251,25 @@ test('a seed reported done without any edit counts as failed, and its applier ru
   assert.equal(labelled(/^apply:seeds/)[0].opts.effort, 'low')
 })
 
+test('a change reported across batches but never made schedules no sweep', async (t) => {
+  const { r, args } = setUp(t)
+  const same = () => Array.from({ length: 200 }, () => [['a/x.ts', 'b/y.ts']])
+  const { result } = await runWorkflow('simplify', args, agents(r, { a: same(), 'sweep#1': same() }, { edit: false }))
+  assert.deepEqual([result.stopReason, result.iterations, result.sweeps], ['converged', 1, 0])
+})
+
+test('changes that brought the tree back to an earlier state are not reported', async (t) => {
+  const { r, args } = setUp(t)
+  const texts = ['let inlined = 1\n', 'let extracted = 1\n', 'let inlined = 1\n']
+  const play = agents(r, { a: Array.from({ length: 9 }, () => [['a/x.ts']]) })
+  const { result } = await runWorkflow('simplify', args, (label, prompt) => {
+    const answer = play(label, prompt)
+    if (label.startsWith('apply:a')) r.write('a/x.ts', texts.shift())
+    return answer
+  })
+  assert.deepEqual([result.stopReason, result.iterations, result.changesApplied], ['converged', 3, 1])
+})
+
 test('a base git does not know fails the launch instead of emptying the scope', async (t) => {
   const { args } = setUp(t, { base: 'a'.repeat(40) })
   const { result } = await runWorkflow('simplify', args, () => { throw new Error('no agent expected') })
