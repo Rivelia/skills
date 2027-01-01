@@ -375,10 +375,65 @@ test('a file only moved keeps its comments and gets no finder, one moved and edi
   assert.deepEqual([...new Set(listed)], ['- new/edited.ts'])
 })
 
-test('a base git does not know fails the launch instead of emptying the scope', async (t) => {
-  const { args } = setUp(t, { base: 'a'.repeat(40) })
-  const { result } = await runWorkflow('mergeReady', args, () => { throw new Error('no agent expected') })
-  assert.equal(result.stopReason, 'prepare-failed')
+test('a diff git cannot make fails the launch instead of emptying the scope', async (t) => {
+  const none = () => { throw new Error('no agent expected') }
+  const { r, args } = setUp(t)
+  r.git('config', 'diff.orderFile', '/nowhere')
+  assert.equal((await runWorkflow('mergeReady', args, none)).result.stopReason, 'prepare-failed')
+  const unknown = setUp(t, { base: 'a'.repeat(40) })
+  assert.equal((await runWorkflow('mergeReady', unknown.args, none)).result.stopReason, 'prepare-failed')
+})
+
+test('a comment in a file whose diff the attributes turn off reaches Comment Sicko', async (t) => {
+  const { r, args } = setUp(t)
+  r.write('.gitattributes', '*.ts -diff\n')
+  r.write('a.ts', 'let v = 2 // why\n')
+  args.loopStart = r.commit('comment')
+  const { labelled } = await runWorkflow('mergeReady', args, agents(r, [[]]))
+  assert.deepEqual(labelled(/^sicko/).map((c) => c.label), ['sicko:a.ts@opening'])
+})
+
+test('a file a hook adds to a comment-only pass holds the run', async (t) => {
+  const { r, args } = setUp(t)
+  r.write('.git/hooks/pre-commit', '#!/bin/sh\n! git diff --cached --name-only | grep -qx b.ts || { echo "let side = 1" > side.ts; git add side.ts; }\n')
+  let stripped = false
+  const { result } = await runWorkflow('mergeReady', args, agents(r, [[{ file: 'b.ts', severity: 'low' }]], {
+    fixText: () => 'let fixed = 1 // why\n',
+    extra: (label) => {
+      if (label === 'sicko:b.ts@seeds') {
+        chmodSync(join(r.root, '.git/hooks/pre-commit'), 0o755)
+        stripped = true
+        r.write('b.ts', 'let fixed = 1\n')
+        return { touchedFiles: ['b.ts'], deletions: 1, mustKills: [], skips: [] }
+      }
+      if (label.startsWith('audit')) return { verdict: 'accept', failure: '', restored: [], deletedKeeps: 0, mustKills: [], constraints: [] }
+      if (label === 'commit@seeds') { r.commit('strip'); return { discarded: [], problem: '' } }
+    },
+  }))
+  assert.ok(stripped)
+  assert.deepEqual(result.failedStages, ['the seeds comment pass committed more than deleted comments, unreviewed: side.ts'])
+})
+
+test('a redesign keeps the tracked file its check regenerates, for the next round to read', async (t) => {
+  const { r, args } = setUp(t, { checkCmd: '! grep -q redesigned a.ts || echo "let generated = 1" > b.ts' })
+  const again = [{ file: 'a.ts', severity: 'high' }]
+  const { result } = await runWorkflow('mergeReady', args, agents(r, [again, again, again], {
+    design: { verdict: 'redesign', reason: 'Shared.', design: 'Better.', replaces: [], revalidate: '', cons: [], files: ['a.ts'] },
+    fixText: (n) => `let v = ${n}\nlet w = 1\nlet x = 1\n`,
+    extra: (label) => {
+      if (label.startsWith('redesign skeptic')) return { cons: [] }
+      if (label.startsWith('redesign a.ts')) { r.write('a.ts', 'redesigned\n'); return { done: true, reason: '' } }
+      if (label.startsWith('commit redesign')) { r.commit('redesign'); return {} }
+    },
+  }))
+  assert.deepEqual([result.designReviews[0].auto.files, r.read('b.ts')], [['a.ts', 'b.ts'], 'let generated = 1\n'])
+})
+
+test('a design reviewer that died is listed in failedStages', async (t) => {
+  const { r, args } = setUp(t)
+  const again = [{ file: 'a.ts', severity: 'high' }]
+  const { result } = await runWorkflow('mergeReady', args, agents(r, [again, again, again], { design: null }))
+  assert.deepEqual([result.stopReason, result.failedStages], ['converged', ['the design reviewer of a.ts died']])
 })
 
 test('uncommitted changes stop the launch untouched', async (t) => {

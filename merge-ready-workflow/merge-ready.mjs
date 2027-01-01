@@ -473,7 +473,7 @@ async function scanComments(files, base, label, phaseName) {
   const scans = await parallel(Array.from({ length: Math.ceil(files.length / SCAN_FILES) }, (_, c) => async () => {
     const chunk = files.slice(c * SCAN_FILES, (c + 1) * SCAN_FILES)
     const rows = chunk.map((f) => `${Object.keys(COMMENT_SYNTAX).find((k) => COMMENT_SYNTAX[k].test(f)) || 'any'} ${shellQuote(f)}`)
-    const ranges = base ? `git --literal-pathspecs diff --no-ext-diff --no-color -U0 ${base} -- "$f" | sed -n 's/^@@ [^+]*+\\([0-9,]*\\) @@.*/@ \\1/p'` : 'echo "@ 1,99999999"'
+    const ranges = base ? `git --literal-pathspecs diff --no-ext-diff --no-color --text -U0 ${base} -- "$f" | sed -n 's/^@@ [^+]*+\\([0-9,]*\\) @@.*/@ \\1/p'` : 'echo "@ 1,99999999"'
     const r = await sh(`scan() {\n  i=$((i + 1)); f=$2\n  [ -f "$f" ] || return 0\n  n=$({ ${ranges}; echo @@; cat -- "$f"; } | awk -v syntax="$1" '${COMMENT_SCAN}')\n  [ -z "$n" ] || { m=$((m + 1)); echo "$i $n"; }\n}\n${rows.map((l) => `scan ${l}`).join('\n')}\necho "scanned $i $((m + 0))"`, `${label}${c ? ` ${c + 1}` : ''}`, phaseName)
     const found = [...(r?.out || '').matchAll(/^(\d+) (\d+)$/gm)].map((m) => [chunk[m[1] - 1], Number(m[2])])
     return r?.out.endsWith(`scanned ${chunk.length} ${found.length}`) ? found : null
@@ -560,7 +560,8 @@ log(`scope ${SCOPE}${BASE ? ` against ${BASE.slice(0, 8)}` : ''}, a comment pass
 
 phase('Prepare')
 // A file only moved, with no edit, is left out: its new path would read as all new.
-const launchFiles = await shLines(SCOPE === 'codebase' ? `${GIT} ls-files` : `git cat-file -e '${BASE}^{commit}' && ${GIT} diff -M --raw ${BASE} | awk -F'\\t' '{ split($1, m, " ") } m[5] != "R100" || m[1] != ":" m[2] { print $NF }'`, 'list files', 'Prepare')
+const LIST_CMD = `l=$(${SCOPE === 'codebase' ? `${GIT} ls-files` : `${GIT} diff -M --raw ${BASE}`}) && printf '%s\\n' "$l" | awk -F'\\t' '{ split($1, m, " ") } NF && (m[5] != "R100" || m[1] != ":" m[2]) { print $NF }'`
+const launchFiles = await shLines(LIST_CMD, 'list files', 'Prepare')
 const [launchHead, ...dirty] = (await sh(`git rev-parse HEAD\n${GIT} status --porcelain --untracked-files=all | head -n 20`, 'read tree', 'Prepare'))?.out.split('\n').filter(Boolean) || []
 const launch = launchFiles && !dirty.length && /^[0-9a-f]{40,64}$/.test(launchHead || '') ? { files: launchFiles, head: launchHead } : null
 if (!launch) {
@@ -767,7 +768,7 @@ async function autoRedesign(round, proposal) {
     const restored = await isClean(`tree after redesign @${round}`)
     return { applied: false, why, dirty: restored ? [] : paths.length ? paths : ['(redesign restore failed: run git status)'] }
   }
-  await sh('git checkout -q -- . && git clean -fdq', `drop check outputs @${round}`, 'Design')
+  await sh('git clean -fdq', `drop check outputs @${round}`, 'Design')
   await run(redesignCommitPrompt(proposal), { label: `commit redesign @${round}`, phase: 'Design', ...COMMIT_OPTS })
   const sha = (await sh('git rev-parse HEAD', `HEAD after redesign @${round}`, 'Design'))?.out.trim()
   if (!sha || sha === start || !(await isClean(`tree after redesign @${round}`))) return { applied: false, why: 'its commit agent did not commit it cleanly', dirty: paths }
@@ -806,11 +807,12 @@ if (launch) {
 }
 
 for (let round = 1; launch && !stopReason && round <= MAX_ROUNDS; round++) {
-  const fullScope = [...new Set([...launch.files, ...(allFixes.length || commentTouched.size ? await filesTheLoopChanged() : [])])].sort()
+  const loopChanged = allFixes.length || commentTouched.size ? await filesTheLoopChanged() : []
+  const fullScope = [...new Set([...launch.files, ...loopChanged])].sort()
   const active = fullScope.filter((f) => (cleanStreak.get(f) || 0) < QUIET_ROUNDS)
   const confirmation = confirmNext || (fullScope.length > 0 && active.length === 0)
   confirmNext = false
-  const inScope = confirmation ? await filesTheLoopChanged() : active
+  const inScope = confirmation ? loopChanged : active
   if (confirmation && !inScope.length) {
     stopReason = 'converged'
     log(`round ${round}: the loop changed nothing left to confirm; the review loop is done`)
@@ -1087,11 +1089,13 @@ function childFailures(what, r) {
     ['fixup-died', 'unverified'].includes(r.verification) && `nothing verified ${what} (${r.verification})`,
     (r.checkFailures || r.unresolvedCheckFailures || []).length && `the check still fails after ${what}`,
     [...(r.deadBatches || []), ...(r.revertedBatches || [])].some((b) => !b.reverted) && `${what} left the edits of a failed batch in place`,
+    r.mode && r.mode !== 'full' && r.fixFiles.length && `${what} committed more than deleted comments, unreviewed: ${r.fixFiles.join(', ')}`,
   ] : []
 }
 
 const failedStages = [
   ...childFailures('the opening comment pass', openingComments),
+  ...designReviews.filter((d) => d.failed).map((d) => `the design reviewer of ${d.file} died`),
   ...childFailures('the seeds comment pass', seedsComments),
   debtReview.error,
   simplify.error,

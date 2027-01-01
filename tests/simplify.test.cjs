@@ -328,10 +328,34 @@ test('a run whose edits all cancelled out runs no check', async (t) => {
   assert.deepEqual([result.verification, result.changesApplied, result.commit.committed], ['no-changes', 0, false])
 })
 
-test('a base git does not know fails the launch instead of emptying the scope', async (t) => {
+test('a diff git cannot make fails the launch instead of emptying the scope', async (t) => {
+  for (const scope of ['branch', 'codebase']) {
+    const { r, args } = setUp(t, { scope, ...(scope === 'codebase' ? { base: undefined } : {}) })
+    if (scope === 'codebase') r.write('.git/index', 'broken')
+    else r.git('config', 'diff.orderFile', '/nowhere')
+    const { result } = await runWorkflow('simplify', args, () => { throw new Error('no agent expected') })
+    assert.equal(result.skipped, 'prepare-failed', scope)
+  }
   const { args } = setUp(t, { base: 'a'.repeat(40) })
   const { result } = await runWorkflow('simplify', args, () => { throw new Error('no agent expected') })
   assert.equal(result.skipped, 'prepare-failed')
+})
+
+test('a run is complete only when its closing comment pass is too', async (t) => {
+  for (const dies of [false, true]) {
+    const { r, args } = setUp(t)
+    delete args.skipComments
+    const play = agents(r, { a: [[['a/x.ts']]] })
+    const { result } = await runWorkflow('simplify', { ...args, noCommentsScript: SCRIPTS.noComments }, (label, prompt) => {
+      if (label.startsWith('sicko')) { r.write('a/x.ts', 'let simpler = 1\n'); return { touchedFiles: ['a/x.ts'], deletions: 1, mustKills: [], skips: [] } }
+      if (label.startsWith('audit')) return { verdict: 'accept', failure: '', restored: [], deletedKeeps: 0, mustKills: [], constraints: [] }
+      if (label.startsWith('commit@')) { if (dies) return null; r.commit('strip'); return { discarded: [], problem: '' } }
+      const answer = play(label, prompt)
+      if (label.startsWith('apply:a')) r.write('a/x.ts', 'let simpler = 1 // why\n')
+      return answer
+    })
+    assert.deepEqual([result.stopReason, result.commit.clean, result.complete], ['converged', true, !dies])
+  }
 })
 
 test('a seed applied across batches gets the sweep over what it changed', async (t) => {

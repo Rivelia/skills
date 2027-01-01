@@ -1,7 +1,7 @@
 # Reporting a merge-ready.mjs result
 
 What the fields mean:
-- A round leads to another when its `decision.reasons` is non-empty. A file found clean two rounds in a row is set aside (`setAside` counts them) until a fix touches it. After a quiet round with files set aside, a `confirmation` round has one finder read everything the loop changed; only a high or critical finding, or its finder dying, reopens the loop, so no later round reviews a medium fix it lands.
+- `decision.reasons` says why a round led to another. A file found clean two rounds in a row is set aside (`setAside` counts them) until a fix touches it. After a quiet round with files set aside, a `confirmation` round has one finder read everything the loop changed; only a high or critical finding, or its finder dying, reopens the loop, so no later round reviews a medium fix it lands.
 - `stopReason`: `converged`, the only one that goes on to simplify; `redesign-suggested`, a redesign that could not land by itself; `scope-empty`; or a failure (`max-rounds`, `possibly-dirty`, `comments-failed`, `prepare-failed`, `review-failed`, `agent-failed`, `agent-limit`) that `stopDetail` explains.
 - `designReviews`: the verdict on each file that took a production fix three rounds in a row. A redesign lands by itself, and later rounds review it, only when reviewer and skeptic find no cost, nothing needs measuring again, it stays in the files it names, shrinks them, deletes no line of an existing test and passes `checkCmd`. Its `auto` says whether it `applied`, or `why` not.
 

@@ -60,8 +60,8 @@ const PRUNE_EXTS = input.pruneExts.map((e) => (e.startsWith('.') ? e : `.${e}`))
 const GIT = 'git -c core.quotePath=false'
 const REPO = `Repository: ${ROOT}. Report paths relative to it; some may hold brackets, so pass \`--literal-pathspecs\` to git.`
 // A file only moved, with no edit, is left out: its new path would read as all new.
-const LIST_TRACKED_CMD = SCOPE === 'codebase' ? `${GIT} ls-files` : `${GIT} diff -M --raw ${BASE} | awk -F'\\t' '{ split($1, m, " ") } m[5] != "R100" || m[1] != ":" m[2] { print $NF }'`
-const LIST_FILES_CMD = `${BASE ? `git cat-file -e '${BASE}^{commit}' && ` : ''}{ ${LIST_TRACKED_CMD} | while IFS= read -r f; do [ -f "$f" ] && echo "$f"; done || :; }`
+const LIST_CMD = `l=$(${SCOPE === 'codebase' ? `${GIT} ls-files` : `${GIT} diff -M --raw ${BASE}`}) && printf '%s\\n' "$l" | awk -F'\\t' '{ split($1, m, " ") } NF && (m[5] != "R100" || m[1] != ":" m[2]) { print $NF }'`
+const LIST_FILES_CMD = `${LIST_CMD} | while IFS= read -r f; do [ ! -f "$f" ] || echo "$f"; done`
 
 const AGENT_LIMIT_ERRORS = ['WorkflowAgentCapError', 'WorkflowBudgetExceededError']
 
@@ -189,7 +189,7 @@ async function scanComments(files, base, label, phaseName) {
   const scans = await parallel(Array.from({ length: Math.ceil(files.length / SCAN_FILES) }, (_, c) => async () => {
     const chunk = files.slice(c * SCAN_FILES, (c + 1) * SCAN_FILES)
     const rows = chunk.map((f) => `${Object.keys(COMMENT_SYNTAX).find((k) => COMMENT_SYNTAX[k].test(f)) || 'any'} ${shellQuote(f)}`)
-    const ranges = base ? `git --literal-pathspecs diff --no-ext-diff --no-color -U0 ${base} -- "$f" | sed -n 's/^@@ [^+]*+\\([0-9,]*\\) @@.*/@ \\1/p'` : 'echo "@ 1,99999999"'
+    const ranges = base ? `git --literal-pathspecs diff --no-ext-diff --no-color --text -U0 ${base} -- "$f" | sed -n 's/^@@ [^+]*+\\([0-9,]*\\) @@.*/@ \\1/p'` : 'echo "@ 1,99999999"'
     const r = await sh(`scan() {\n  i=$((i + 1)); f=$2\n  [ -f "$f" ] || return 0\n  n=$({ ${ranges}; echo @@; cat -- "$f"; } | awk -v syntax="$1" '${COMMENT_SCAN}')\n  [ -z "$n" ] || { m=$((m + 1)); echo "$i $n"; }\n}\n${rows.map((l) => `scan ${l}`).join('\n')}\necho "scanned $i $((m + 0))"`, `${label}${c ? ` ${c + 1}` : ''}`, phaseName)
     const found = [...(r?.out || '').matchAll(/^(\d+) (\d+)$/gm)].map((m) => [chunk[m[1] - 1], Number(m[2])])
     return r?.out.endsWith(`scanned ${chunk.length} ${found.length}`) ? found : null
@@ -447,16 +447,17 @@ if (!input.skipComments) {
   const candidates = scopeFiles.filter((f) => PRUNE_EXTS.some((e) => f.endsWith(e)))
   const lines = await scanComments(candidates, BASE, 'scan comments', 'Comments')
   if (!lines) log('the comment scan failed; every candidate goes to Comment Sicko')
-  const { result, error } = await runChild(input.noCommentsScript, { mode: 'flags', root: ROOT, files: lines ? Object.keys(lines) : candidates, ...(lines ? { lines } : {}), ...(BASE ? { base: BASE } : {}), tag: 'opening' }, 'opening comment pass')
+  const files = lines ? Object.keys(lines) : candidates
+  const { result, error } = files.length ? await runChild(input.noCommentsScript, { mode: 'flags', root: ROOT, files, ...(lines ? { lines } : {}), ...(BASE ? { base: BASE } : {}), tag: 'opening' }, 'opening comment pass') : { result: null, error: null }
   openingComments = result
-  const openingFailure = error || (result.commit && result.commit.clean !== true && 'the opening comment pass did not commit its edits, which may sit uncommitted in the working tree')
+  const openingFailure = error || (result && !result.commit.clean && 'the opening comment pass did not commit its edits, which may sit uncommitted in the working tree')
   if (openingFailure) {
     log(`simplify skipped: ${openingFailure}`)
     return { skipped: 'comments-failed', error: openingFailure, comments: { opening: result, closing: null } }
   }
-  seeds = result.seeds ?? []
-  if (result.head) startHead = result.head
-  if (result.commit?.committed) {
+  seeds = result?.seeds ?? []
+  if (result?.head) startHead = result.head
+  if (result?.commit.committed) {
     const hash = await snapshot('hash:tree@comments', 'Prepare')
     if (hash) startHash = hash
     else log('the tree could not be hashed after the opening comment pass; the first round may read it as moved')
@@ -493,7 +494,7 @@ function topDir(path) {
 }
 
 function newBatch(name, group, files) {
-  return { name, group, files, status: 'active', progress: 'unread', visits: 0 }
+  return { name, group, files, status: 'active', progress: 'unread' }
 }
 
 const isPending = (b) => b.status === 'active' || b.status === 'retrying'
@@ -527,7 +528,7 @@ function batchScope() {
 function finderPrompt(batch, isSweep) {
   const note = isSweep
     ? 'This is the last sweep, over the files the run changed: report only what earlier rounds clearly missed or an inconsistency they left between files.'
-    : batch.visits > 0 ? `Earlier rounds already simplified these files ${batch.visits === 1 ? 'once' : `${batch.visits} times`}.` : ''
+    : ''
   return `${REPO}
 
 You are the finder of an automated code-simplification loop. Report every refinement worth making in the files below, and edit nothing. A refinement:
@@ -859,7 +860,6 @@ while (true) {
       if (r?.rejected) allRejected.push(...r.rejected)
       continue
     }
-    if (!isSweep) batch.visits++
     if (r.status === 'clean') {
       batch.status = 'settled'
       continue
@@ -1011,15 +1011,8 @@ if (stopReason === 'all-batches-abandoned-after-progress') {
   if (roundsMoved) say('The tree was left edited.')
   else if (anyRead) say('Earlier rounds analysed part of the scope without recording any change.')
 }
-function unsettled(phaseName, reason, changed) {
-  if (reason === 'max-iterations') say(`The ${phaseName} phase did not settle within ${MAX_ROUNDS} rounds; the summary covers the work done so far.`)
-  else if (reason === 'hash-unavailable') say(`The tree could not be hashed during the ${phaseName} phase, so its convergence could not be confirmed; the summary covers the work done so far.`)
-  else return
-  if (changed) say('The tree was edited.')
-  else if (reason === 'max-iterations') say('Nothing was recorded as changed, and the final state could not be confirmed.')
-  else say('Nothing was recorded as changed, an edit could not be ruled out, and the final state could not be confirmed.')
-}
-unsettled('simplify', stopReason, edited)
+if (stopReason === 'max-iterations') say(`The loop did not settle within ${MAX_ROUNDS} rounds; the summary covers the work done so far.`)
+if (stopReason === 'hash-unavailable') say(`The tree could not be hashed, so convergence could not be confirmed${edited ? '' : ' nor an edit ruled out'}; the summary covers the work done so far.`)
 if (!input.skipComments && closingSkipped && commentFiles.length) say(`The closing comment pass did not run: ${closingSkipped}, so the comments the appliers wrote are still in the tree.`)
 if (closingError) say(`The closing comment pass failed (${closingError}), so the comments the appliers wrote may still be in the tree.`)
 if (closingComments?.commit && !closingComments.commit.clean) say(`The closing comment pass's commit is incomplete or could not be read: ${closingComments.commit.reason}.`, true)
@@ -1059,6 +1052,8 @@ function firstSentence(text) {
 }
 
 return {
+  // Whether the scope is done, so that a next run may start from `head`.
+  complete: stopReason === 'converged' && commit.clean && !unverified && !outstandingFailures.length && !unanalyzedFiles.length && !abandonedAfterProgress.length && !closingError && closingComments?.commit.clean !== false,
   iterations,
   sweeps,
   stopReason,

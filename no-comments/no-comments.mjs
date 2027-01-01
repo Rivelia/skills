@@ -505,7 +505,7 @@ const constraints = accepted.flatMap((r) => r.audit.constraints)
 log(`no-comments${TAG}: ${out.deletions} comment(s) deleted, ${out.restored.length} restored, ${flags.length} MUST KILL flag(s), ${constraints.length} constraint(s), ${out.revertedBatches.length} batch(es) rejected, ${out.deadBatches.length} dead`)
 
 let fixDispatched = false
-const strippedTree = MODE === 'full' && (out.deletions > 0 || flags.length || constraints.length) ? await snapshot(`snapshot${TAG}`, 'Fix') : null
+const strippedTree = out.deletions > 0 || flags.length || constraints.length ? await snapshot(`snapshot${TAG}`, 'Fix') : null
 if (MODE === 'flags') {
   out.seeds = [
     ...flags.map((f) => ({ kind: 'must-kill', file: f.file, symbol: f.symbol, description: f.reason })),
@@ -570,7 +570,7 @@ const summary = [
 const { commit, head } = await commitTree(commitPrompt(summary, [...new Set([fixDispatched && CHECKS, CHECK_CMD].filter(Boolean))]), `commit${TAG}`)
 out.commit = commit
 out.head = head
-if (MODE === 'full') out.fixFiles = await changedAfter(strippedTree, commit, `fix files${TAG}`)
+out.fixFiles = await changedAfter(strippedTree, commit, `fix files${TAG}`)
 log(commit.committed ? `no-comments${TAG}: committed as ${commit.commitSha}` : `no-comments${TAG}: nothing committed (${commit.reason})`)
 
 return out
