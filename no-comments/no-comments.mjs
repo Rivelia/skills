@@ -59,7 +59,7 @@ const REPO = `Repository: ${ROOT}. Report paths relative to it; some may hold br
 const CONTEXT = input.context ? `${REPO}\n${input.context.trim()}` : REPO
 const CONVENTION = input.context ? "the project's commit convention" : "the project's commit convention (see `git log` and its agent docs)"
 const NO_COMMENTS_LINE = 'Write no comments: reshape code that needs one.'
-const NO_COMMIT = 'Commit nothing: the workflow does.'
+const NO_COMMIT = 'Do not commit.'
 
 const SICKO_PROMPT = `# Comment Sicko
 
@@ -166,7 +166,7 @@ function scopeBlock(files, failure) {
   const guards = MODE === 'full'
     ? ''
     : ' Nothing in this pass reshapes code or runs checks, so a suppression whose rule protects correctness or safety stays in place, restored if it was deleted, its symbol marked `MUST KILL`.'
-  return `${bound}${guards} Other agents edit other files at the same time: touch only these. ${NO_COMMIT}
+  return `${bound}${guards} Other agents edit other files: touch only these. ${NO_COMMIT}
 
 Files:
 ${files.map((f) => `- ${f}`).join('\n')}${failure ? `\n\nAn earlier pass over these files was rejected and reverted: ${failure}` : ''}`

@@ -9,16 +9,16 @@ One Workflow, [review.mjs](review.mjs), runs a finder per dimension, skeptics on
 
 ## Steps
 
-1. **Resolve the arguments**: a scope, then an optional model name for the implementers, which otherwise run on the session's. Without a scope, or when an argument makes no sense, ask the user and stop. The scope is a name below, or a commit-ish where the work starts (the `since` scope).
+1. **Resolve the arguments**: a scope, then an optional model name for the implementers, which otherwise run on the session's. If the scope is missing or an argument unclear, ask the user and stop. The scope is a name below, or a commit-ish where the work starts (the `since` scope).
 
    `base` is the commit bounding the diff:
    - `uncommitted`: `git rev-parse HEAD`.
-   - `branch`: `git merge-base HEAD "$(git symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null || git rev-parse --verify -q --abbrev-ref origin/main || echo main)"`.
+   - `branch`: `git merge-base HEAD "$(git symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null || echo origin/main)"`.
    - `unpushed`: `git merge-base HEAD @{upstream}`; without an upstream, ask which remote ref bounds the work.
    - `since`: the sha the commit-ish resolves to, which must be an ancestor of HEAD.
    - `codebase`: none.
 
-2. **Commit the user's work**, once `base` is resolved: every stage commits or discards what is uncommitted. If `git status --porcelain -uall` prints anything, first look at the untracked files. When one looks like a secret or a scratch file (`.env*`, a key, credentials, a `tmp` or `scratch` name), list them, ask the user and stop; what they want kept out goes in `.gitignore`, `.git/info/exclude` or out of the tree. Then `git add -A` and `git commit -m "wip: work in progress before adversarial review"`, with no trailers. That commit is `W`. Launch only once that status prints nothing.
+2. **Commit the user's work**, once `base` is resolved: every stage commits or discards what is uncommitted. If `git status --porcelain -uall` prints anything, first look at the untracked files. When one looks like a secret or a scratch file (`.env*`, a key, credentials, a `tmp` or `scratch` name), list them, ask the user and stop; what they want kept out goes in `.gitignore`, `.git/info/exclude` or out of the tree. Then `git add -A` and `git commit -m "wip: work in progress before adversarial review"`, with no trailers. That commit is `W`. Launch only once it prints nothing.
 
 3. **Design the dimensions** from the shape of the scope: `git diff --stat <base>`, or for `codebase` the file count per directory. If it is empty, say so and stop. The finders read the hunks themselves.
 

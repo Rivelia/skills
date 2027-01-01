@@ -338,7 +338,7 @@ const APPLY_SCHEMA = {
         properties: {
           group: { type: 'string', enum: GROUPS },
           description: { type: 'string', description: 'One sentence: what changed.' },
-          files: { type: 'array', items: { type: 'string' }, description: 'Every file it changed or created.' },
+          files: { type: 'array', items: { type: 'string' }, description: 'Every file it touched.' },
         },
         required: ['group', 'description', 'files'],
       },
@@ -381,10 +381,10 @@ const FIX_SCHEMA = {
 }
 
 const NO_COMMENTS_LINE = 'Write no comments: reshape code that needs one.'
-const NO_COMMIT = 'Commit nothing: the workflow does.'
-const SHARED_TREE_LINE = 'Other agents work in this tree at the same time: run no project-wide command (typecheck, build, lint, test suite).'
+const NO_COMMIT = 'Do not commit.'
+const SHARED_TREE_LINE = 'Other agents edit this tree too: run no project-wide command (typecheck, build, lint, tests).'
 const DELETED_COMMENT_HINT = 'A deleted comment is in the last commits touching the file (`git log -p -n 3 -- <file>`).'
-const FAITHFUL_LINE = 'Implement each as described. When one proves unsafe or impossible once you see the code, report it in `failed` rather than improvise, and undo what you began by hand: git would take earlier uncommitted edits with it.'
+const FAITHFUL_LINE = 'Implement each as described. Report one that proves unsafe or impossible in `failed` rather than improvise, and undo its edits by hand: git would take others too.'
 
 const SEED_APPLY_SCHEMA = {
   type: 'object',
@@ -396,7 +396,7 @@ const SEED_APPLY_SCHEMA = {
         properties: {
           index: { type: 'integer', description: 'The seed\'s `index` field.' },
           description: { type: 'string', description: 'One sentence: what changed.' },
-          files: { type: 'array', items: { type: 'string' }, description: 'Every file it changed or created.' },
+          files: { type: 'array', items: { type: 'string' }, description: 'Every file it touched.' },
           kind: { type: 'string', enum: ['reshape', 'type', 'lint', 'test', 'runtime-check'], description: 'For a constraint, what enforces it; else reshape.' },
           where: { type: 'string', description: 'For a constraint: the symbol, rule or test that enforces it. Else empty.' },
         },
@@ -566,7 +566,7 @@ const APPLY_LINE = `${NO_COMMENTS_LINE} ${NO_COMMIT} ${SHARED_TREE_LINE} Verify 
 function applyPrompt(approved) {
   return `${REPO}
 
-Apply the code simplifications below, which an independent judge approved, keeping behaviour exactly. ${FAITHFUL_LINE} ${APPLY_LINE}
+Apply these code simplifications, keeping behaviour exactly. ${FAITHFUL_LINE} ${APPLY_LINE}
 
 Simplifications (JSON):
 ${JSON.stringify(approved)}`
@@ -590,8 +590,8 @@ ${JSON.stringify(list.map(({ kind, file, symbol, description }) => ({ kind, file
 function seedApplyPrompt(approved) {
   return `${REPO}
 
-Apply the seeds below in order; an independent judge approved them. ${FAITHFUL_LINE}
-- must-kill: reshape the named symbol (rename, extract, type or rearchitect) until the behaviour its comment explained is obvious without it. Make the smallest root-cause fix in scope, remove every named workaround, bolt on no symptom guard.
+Apply these seeds in order. ${FAITHFUL_LINE}
+- must-kill: reshape the named symbol (rename, extract, type or rearchitect) until the behaviour its comment explained is obvious without it. Make the smallest root-cause fix, remove every named workaround, bolt on no symptom guard.
 - constraint: encode the cheapest enforcement: a type; else a lint rule; else a test; a runtime check only when none of those can express it.
 - debt: make the change it describes in the files it names, keeping behaviour.
 

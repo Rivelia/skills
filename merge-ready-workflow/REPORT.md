@@ -3,7 +3,7 @@
 What the fields mean:
 - `decision.reasons` says why a round led to another. A file found clean two rounds in a row is set aside (`setAside` counts them) until a fix touches it. After a quiet round with files set aside, a `confirmation` round has one finder read everything the loop changed; only a high or critical finding, or its finder dying, reopens the loop, so no later round reviews a medium fix it lands.
 - `stopReason`: `converged`, the only one that goes on to simplify; `redesign-suggested`, a redesign that could not land by itself; `scope-empty`; or a failure (`max-rounds`, `possibly-dirty`, `comments-failed`, `prepare-failed`, `review-failed`, `agent-failed`, `agent-limit`) that `stopDetail` explains.
-- `designReviews`: the verdict of each design review, which findings in one file fixed in production code three rounds in a row can trigger. A redesign lands by itself, and later rounds review it, only when reviewer and skeptic find no cost, nothing needs measuring again, it stays in the files it names, shrinks them, deletes no line of an existing test and passes `checkCmd`. Its `auto` says whether it `applied`, or `why` not.
+- `designReviews`: the verdicts on files that kept taking production fixes. A redesign that costs nothing and passes `checkCmd` lands by itself, and later rounds review it: its `auto` says whether it `applied`, or `why` not.
 
 Report, in this order:
 
@@ -28,4 +28,4 @@ Then the notes that apply:
 - The model argument, when given, and what it ran.
 - `W`, so the user can reword or squash it.
 
-End with the final HEAD and the command that goes on: `/merge-ready-workflow <sha>` when it `converged` with no `failedStages`, else `/merge-ready-workflow <base>` (or `codebase`), which reviews the whole scope again.
+End with the final HEAD and the command that goes on: `/merge-ready-workflow <sha>` when it `converged` with no `failedStages`, else `/merge-ready-workflow <base>` (or `codebase`).

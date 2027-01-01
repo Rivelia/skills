@@ -1,11 +1,10 @@
 const { test } = require('node:test')
 const assert = require('node:assert/strict')
 const { execFileSync } = require('node:child_process')
-const { chmodSync, readFileSync } = require('node:fs')
+const { chmodSync } = require('node:fs')
 const { join } = require('node:path')
 const { repo } = require('./harness.cjs')
 
-const COMPARISON = /```bash\n(own\(\)[\s\S]*?)\n```/.exec(readFileSync(join(__dirname, '../babysit/SKILL.md'), 'utf8'))[1]
 const LINES = '1\n2\n3\n4\n5\n6\n7\n8\n9\n'
 
 // Rebases what `change` commits on a branch onto what `target` commits, and lists
@@ -16,7 +15,7 @@ function altered(t, change, target, resolve) {
   const main = r.git('branch', '--show-current')
   r.git('checkout', '-q', '-b', 'mr')
   change(r, main)
-  const values = { 'old base': r.git('merge-base', main, 'HEAD'), 'old HEAD': r.git('rev-parse', 'HEAD') }
+  const before = [r.git('merge-base', main, 'HEAD'), r.git('rev-parse', 'HEAD')]
   r.git('checkout', '-q', main)
   target(r)
   r.commit('target')
@@ -29,9 +28,7 @@ function altered(t, change, target, resolve) {
   } else {
     r.git('rebase', '-q', main)
   }
-  values.base = main
-  const command = COMPARISON.replace(/<(old base|old HEAD|base)>/g, (_, name) => values[name])
-  return execFileSync('bash', ['-c', command], { cwd: r.root, encoding: 'utf8' }).split('\n').filter(Boolean)
+  return execFileSync(join(__dirname, '../babysit/rebased-files.sh'), [...before, main], { cwd: r.root, encoding: 'utf8' }).split('\n').filter(Boolean)
 }
 
 const everyKind = (r) => {
